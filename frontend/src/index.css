@@ -1,0 +1,92 @@
+@import "tailwindcss";
+
+:root {
+  font-family: Inter, 'Segoe UI', sans-serif;
+  color: var(--ice-white);
+  background: var(--midnight-navy);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+
+  --midnight-navy: #080B18;
+  --deep-winter-blue: #111329;
+  --sidebar-navy: #0B0D1A;
+  --ice-white: #F5F3F8;
+  --snow-blue: #DCEEFF;
+  --christmas-red: #B82032;
+  --emerald-green: #174B3B;
+  --champagne-gold: #E8C879;
+  --purple-accent: #9B7AE8;
+  --lavender: #D9CCFF;
+  --night: var(--midnight-navy);
+  --surface: var(--deep-winter-blue);
+  --surface-raised: var(--deep-winter-blue);
+  --surface-soft: var(--deep-winter-blue);
+  --border: rgba(220, 216, 240, 0.14);
+  --border-strong: rgba(220, 216, 240, 0.24);
+  --text: var(--ice-white);
+  --muted: var(--snow-blue);
+  --quiet: var(--snow-blue);
+  --gold: var(--champagne-gold);
+  --emerald: var(--emerald-green);
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-8: 48px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --shadow-panel: 0 20px 60px rgba(2, 8, 18, 0.32);
+  --ease-premium: cubic-bezier(.22, 1, .36, 1);
+  --z-background: 0;
+  --z-content: 10;
+  --z-nav: 30;
+  --z-modal: 50;
+  --z-toast: 60;
+
+  font-optical-sizing: auto;
+  font-weight: 400;
+}
+
+* { box-sizing: border-box; }
+
+html {
+  min-width: 320px;
+  min-height: 100%;
+  background: var(--midnight-navy);
+  scrollbar-color: var(--surface) var(--night);
+}
+
+body {
+  position: relative;
+  isolation: isolate;
+  min-width: 320px;
+  min-height: 100vh;
+  margin: 0;
+  background: linear-gradient(150deg, var(--midnight-navy), var(--deep-winter-blue));
+}
+
+body, button, input, select { font-family: Inter, 'Segoe UI', sans-serif; }
+button, input, select { font-size: inherit; }
+button { color: inherit; }
+a { color: inherit; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 3px;
+}
+::selection { color: var(--night); background: var(--gold); }
+
+#root { min-height: 100vh; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

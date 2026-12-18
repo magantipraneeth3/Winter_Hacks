@@ -1,0 +1,17 @@
+{
+  "name": "SECRET SANTA",
+  "short_name": "Secret Santa",
+  "description": "A Magical Christmas Gift Exchange",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#071426",
+  "theme_color": "#071426",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "64x64",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
