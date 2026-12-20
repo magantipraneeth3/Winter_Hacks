@@ -10,7 +10,7 @@ type Currency = typeof currencies[number]
 
 export default function CreateEvent() {
   const navigate = useNavigate()
-  const { profile, generateInvitationCode, createExchange } = useAppData()
+  const { profile, createExchange } = useAppData()
   const [today] = useState(() => {
     const now = new Date()
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
@@ -31,7 +31,7 @@ export default function CreateEvent() {
   const [saving, setSaving] = useState(false)
   const set = (key: keyof typeof values, value: string) => setValues((current) => ({ ...current, [key]: value }))
 
-  const submit = (event: FormEvent<HTMLFormElement>) => {
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     setError('')
     const min = Number(values.budgetMin)
@@ -45,8 +45,8 @@ export default function CreateEvent() {
     if (!values.date || values.date < today || !values.deadline || values.deadline < today || values.deadline > values.date) {
       return setError('Choose today or future dates, with the delivery deadline on or before the exchange date.')
     }
-    if (!values.city.trim() || !Number.isInteger(limit) || limit < 2 || limit > 100) {
-      return setError('Add a location and set a participant limit between 2 and 100.')
+    if (!values.city.trim() || !Number.isInteger(limit) || limit < 2 || limit > 30) {
+      return setError('Add a location and set a participant limit between 2 and 30.')
     }
     if (!values.organizerCity.trim()) {
       return setError('Add your city so your Secret Santa knows where to ship or deliver your gift.')
@@ -57,7 +57,7 @@ export default function CreateEvent() {
       const organizerProfile = { ...profile, city: values.organizerCity.trim() }
       const exchange: Exchange = {
         id: newId(),
-        code: generateInvitationCode(),
+        code: '',
         name: values.name.trim(),
         organizerId: profile.id,
         organizerName: profile.name,
@@ -75,8 +75,8 @@ export default function CreateEvent() {
         participants: [makeParticipant(organizerProfile)],
         assignments: null,
       }
-      createExchange(exchange)
-      navigate(`/events/${exchange.id}`)
+      const created = await createExchange(exchange)
+      navigate(`/events/${created.id}`)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'The exchange could not be saved.')
       setSaving(false)
@@ -113,7 +113,7 @@ export default function CreateEvent() {
           <div className="field-row">
             <label className="field"><span>Exchange date</span><input required type="date" min={today} value={values.date} onChange={(event) => set('date', event.target.value)} /></label>
             <label className="field"><span>Gift delivery deadline</span><input required type="date" min={today} value={values.deadline} onChange={(event) => set('deadline', event.target.value)} /></label>
-            <label className="field"><span>Participant limit</span><input required type="number" min="2" max="100" step="1" value={values.participantLimit} onChange={(event) => set('participantLimit', event.target.value)} /></label>
+            <label className="field"><span>Participant limit</span><input required type="number" min="2" max="30" step="1" value={values.participantLimit} onChange={(event) => set('participantLimit', event.target.value)} /></label>
           </div>
           <label className="field"><span>Exchange description <span className="optional-label">Optional</span></span><textarea rows={3} maxLength={500} value={values.description} onChange={(event) => set('description', event.target.value)} placeholder="Share the little details that make this exchange special." /></label>
           {error && <p className="form-error" role="alert">{error}</p>}

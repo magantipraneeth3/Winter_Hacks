@@ -33,7 +33,7 @@ export default function Dashboard({ onCreate, onJoin, preview = false }: Dashboa
       && exchange.participants.some((participant) => participant.id === profile.id))
     : []
   const myExchanges = [...createdExchanges, ...joinedExchanges]
-  const assignmentCount = myExchanges.filter((exchange) => Boolean(exchange.assignments?.[profile?.id ?? ''])).length
+  const assignmentCount = myExchanges.filter((exchange) => Boolean(exchange.assignments)).length
   const renderExchangeRows = (items: typeof exchanges) => (
     <div className="exchange-list">
       {items.slice(0, 3).map((exchange) => {
@@ -46,7 +46,7 @@ export default function Dashboard({ onCreate, onJoin, preview = false }: Dashboa
               <span>{exchange.participants.length} participants</span>
             </span>
             <span className="exchange-row-meta"><CalendarDays size={14} />{formatShortDate(exchange.date)}</span>
-            <span className={`event-status event-status--${status.toLowerCase()}`}>{exchange.assignments && exchange.assignments[profile?.id ?? ''] ? <Check size={12} /> : null}{status}</span>
+            <span className={`event-status event-status--${status.toLowerCase()}`}>{exchange.participants.find((participant) => participant.id === profile?.id)?.revealedAt ? <Check size={12} /> : null}{status}</span>
             <ArrowRight className="exchange-row-arrow" size={16} />
           </NavLink>
         )

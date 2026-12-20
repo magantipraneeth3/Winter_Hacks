@@ -7,7 +7,7 @@ import {
 import PageMotion from '../components/PageMotion'
 import { useAppData } from '../services/appData'
 import {
-  generateAssignments, newId, type Exchange, type Participant, type WishlistItem,
+  newId, type Exchange, type Participant, type WishlistItem,
 } from '../services/exchangeStore'
 
 const currencies = ['INR', 'USD', 'EUR', 'GBP'] as const
@@ -17,7 +17,7 @@ type ConfirmState = {
   description: string
   confirmLabel: string
   danger?: boolean
-  onConfirm: () => void
+  onConfirm: () => void | Promise<void>
 } | null
 
 function displayDate(date: string) {
@@ -63,7 +63,7 @@ async function copyText(value: string) {
 export default function ExchangeDetail() {
   const { eventId = '' } = useParams()
   const navigate = useNavigate()
-  const { profile, exchanges, updateExchange, deleteExchange } = useAppData()
+  const { profile, exchanges, updateExchange, deleteExchange, removeParticipant: removeRemoteParticipant, leaveExchange: leaveRemoteExchange, startDraw: startRemoteDraw, getAssignment, revealAssignment } = useAppData()
   const exchange = exchanges.find((item) => item.id === eventId)
   const participant = exchange?.participants.find((item) => item.id === profile?.id)
   const organizer = Boolean(exchange && profile && exchange.organizerId === profile.id)
@@ -75,6 +75,10 @@ export default function ExchangeDetail() {
   const [itemValues, setItemValues] = useState({ name: '', url: '', price: '', description: '' })
   const [confirmState, setConfirmState] = useState<ConfirmState>(null)
   const [justRevealed, setJustRevealed] = useState(false)
+  const [recipientData, setRecipientData] = useState<{
+    exchangeId: string
+    recipient: NonNullable<Awaited<ReturnType<typeof getAssignment>>['recipient']>
+  } | null>(null)
 
   useEffect(() => {
     if (!confirmState) return
@@ -85,8 +89,22 @@ export default function ExchangeDetail() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [confirmState])
 
-  const assignedId = participant && exchange?.assignments ? exchange.assignments[participant.id] : undefined
-  const recipientData = exchange?.participants.find((item) => item.id === assignedId)
+  const drawReady = Boolean(exchange?.assignments)
+
+  useEffect(() => {
+    if (!participant?.revealedAt || !drawReady) return
+    let active = true
+    void getAssignment(eventId).then((result) => {
+      if (active && result.recipient) setRecipientData({ exchangeId: eventId, recipient: result.recipient })
+    }).catch((reason: unknown) => {
+      if (active) setError(reason instanceof Error ? reason.message : 'Your recipient could not be loaded.')
+    })
+    return () => { active = false }
+  }, [drawReady, eventId, getAssignment, participant?.revealedAt])
+
+  const visibleRecipientData = recipientData?.exchangeId === eventId && participant?.revealedAt && drawReady
+    ? recipientData.recipient
+    : null
 
   if (!exchange) {
     return (
@@ -114,11 +132,11 @@ export default function ExchangeDetail() {
     )
   }
 
-  const changeExchange = (update: (current: Exchange) => Exchange) => {
+  const changeExchange = async (update: (current: Exchange) => Exchange) => {
     setError('')
     setMessage('')
     try {
-      updateExchange(exchange.id, update)
+      await updateExchange(exchange.id, update)
       return true
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'This exchange could not be updated.')
@@ -126,7 +144,7 @@ export default function ExchangeDetail() {
     }
   }
 
-  const changeParticipant = (update: (person: Participant) => Participant) => {
+  const changeParticipant = async (update: (person: Participant) => Participant) => {
     return changeExchange((current) => ({
       ...current,
       participants: current.participants.map((person) => person.id === participant.id ? update(person) : person),
@@ -166,10 +184,10 @@ export default function ExchangeDetail() {
       description: 'This permanently deletes the exchange, participant list, wishlists, and draw assignments.',
       confirmLabel: 'Delete exchange',
       danger: true,
-      onConfirm: () => {
+      onConfirm: async () => {
         setConfirmState(null)
         try {
-          deleteExchange(exchange.id)
+          await deleteExchange(exchange.id)
           navigate('/events', { replace: true })
         } catch (reason) {
           setError(reason instanceof Error ? reason.message : 'The exchange could not be deleted.')
@@ -181,16 +199,20 @@ export default function ExchangeDetail() {
   const removeParticipant = (person: Participant) => {
     setConfirmState({
       title: `Remove ${person.name}?`,
-      description: `${person.name} will be removed from this exchange and can rejoin before registration closes.`,
+      description: exchange.assignments
+        ? `Remove ${person.name} and safely rematch the exchange. Anyone who already revealed a match will keep it; the removal will be blocked if that match cannot be preserved.`
+        : `${person.name} will be removed from this exchange and can rejoin before registration closes.`,
       confirmLabel: 'Remove participant',
       danger: true,
-      onConfirm: () => {
+      onConfirm: async () => {
         setConfirmState(null)
-        if (!changeExchange((current) => ({
-          ...current,
-          participants: current.participants.filter((item) => item.id !== person.id),
-        }))) return
-        setMessage(`${person.name} was removed.`)
+        setError('')
+        try {
+          await removeRemoteParticipant(exchange.id, person.id)
+          setMessage(`${person.name} was removed.`)
+        } catch (reason) {
+          setError(reason instanceof Error ? reason.message : 'The participant could not be removed.')
+        }
       },
     })
   }
@@ -201,13 +223,14 @@ export default function ExchangeDetail() {
       description: 'You can rejoin with the invitation code while registration remains open.',
       confirmLabel: 'Leave exchange',
       danger: true,
-      onConfirm: () => {
+      onConfirm: async () => {
         setConfirmState(null)
-        if (!changeExchange((current) => ({
-          ...current,
-          participants: current.participants.filter((item) => item.id !== participant.id),
-        }))) return
-        navigate('/events')
+        try {
+          await leaveRemoteExchange(exchange.id)
+          navigate('/events')
+        } catch (reason) {
+          setError(reason instanceof Error ? reason.message : 'You could not leave this exchange.')
+        }
       },
     })
   }
@@ -220,9 +243,9 @@ export default function ExchangeDetail() {
         ? 'Invited participants will be able to join again.'
         : 'New participants will no longer be able to join, allowing you to run the draw.',
       confirmLabel: nextOpen ? 'Reopen registration' : 'Close registration',
-      onConfirm: () => {
+      onConfirm: async () => {
         setConfirmState(null)
-        if (!changeExchange((current) => ({ ...current, registrationOpen: nextOpen }))) return
+        if (!await changeExchange((current) => ({ ...current, registrationOpen: nextOpen }))) return
         setMessage(nextOpen ? 'Registration is open.' : 'Registration is closed.')
       },
     })
@@ -236,19 +259,12 @@ export default function ExchangeDetail() {
       title: 'Run Secret Santa draw?',
       description: `Assign matches for ${exchange.participants.length} participants? Each person will only see their own recipient, and the draw cannot be repeated.`,
       confirmLabel: 'Start draw',
-      onConfirm: () => {
+      onConfirm: async () => {
         setConfirmState(null)
         setError('')
         setMessage('')
         try {
-          updateExchange(exchange.id, (current) => {
-            if (current.assignments) throw new Error('The draw has already been completed and cannot be repeated.')
-            if (current.registrationOpen) throw new Error('Close registration before starting the draw.')
-            if (current.participants.length < 2) throw new Error('At least two participants are required to make a Secret Santa draw.')
-            const assignments = generateAssignments(current.participants)
-            if (!assignments) throw new Error('No valid draw is possible with these exclusions. Ask participants to adjust their exclusions and try again.')
-            return { ...current, assignments }
-          })
+          await startRemoteDraw(exchange.id)
           setEditing(false)
           setMessage('The Secret Santa draw is ready. Each participant can reveal only their own recipient.')
         } catch (reason) {
@@ -258,13 +274,19 @@ export default function ExchangeDetail() {
     })
   }
 
-  const revealMyRecipient = () => {
-    if (!assignedId) return setError('Your assignment is not available. Contact the organizer.')
-    setJustRevealed(true)
-    changeParticipant((person) => ({ ...person, revealedAt: person.revealedAt ?? new Date().toISOString() }))
+  const revealMyRecipient = async () => {
+    setError('')
+    try {
+      const result = await revealAssignment(exchange.id)
+      if (!result.recipient) throw new Error('Your assignment is not available. Contact the organizer.')
+      setRecipientData({ exchangeId: eventId, recipient: result.recipient })
+      setJustRevealed(true)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Your recipient could not be revealed.')
+    }
   }
 
-  const saveEventEdit = (event: FormEvent<HTMLFormElement>) => {
+  const saveEventEdit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
     const name = String(form.get('name') ?? '').trim()
@@ -281,11 +303,11 @@ export default function ExchangeDetail() {
     if (!date || !deadline || Number.isNaN(Date.parse(date)) || Number.isNaN(Date.parse(deadline)) || deadline > date) {
       return setError('The delivery deadline must be on or before the exchange date.')
     }
-    if (!Number.isInteger(participantLimit) || participantLimit < Math.max(exchange.participants.length, 2) || participantLimit > 100) {
-      return setError('Participant limit must be at least 2 and no lower than the current participant count.')
+    if (!Number.isInteger(participantLimit) || participantLimit < Math.max(exchange.participants.length, 2) || participantLimit > 30) {
+      return setError('Participant limit must be between 2 and 30, and no lower than the current participant count.')
     }
     if (!currencies.includes(currency)) return setError('Choose a supported currency.')
-    if (!changeExchange((current) => ({
+    if (!await changeExchange((current) => ({
       ...current,
       name, city, budgetMin, budgetMax, date, deadline, currency,
       description: String(form.get('description') ?? '').trim(),
@@ -295,7 +317,7 @@ export default function ExchangeDetail() {
     setMessage('Exchange details updated.')
   }
 
-  const submitWishlistItem = (event: FormEvent<HTMLFormElement>) => {
+  const submitWishlistItem = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     const name = itemValues.name.trim()
     const url = itemValues.url.trim()
@@ -304,7 +326,7 @@ export default function ExchangeDetail() {
     if (!name) return setError('Add a gift idea name.')
     if (url && !isValidHttpUrl(url)) return setError('Product links must be valid URLs starting with http:// or https://.')
     const item: WishlistItem = { name, url, price, description, id: editingItem?.id ?? newId() }
-    if (!changeParticipant((person) => ({
+    if (!await changeParticipant((person) => ({
       ...person,
       wishlist: editingItem
         ? person.wishlist.map((existing) => existing.id === item.id ? item : existing)
@@ -328,9 +350,9 @@ export default function ExchangeDetail() {
       description: 'This item will be removed from your wishlist.',
       confirmLabel: 'Remove item',
       danger: true,
-      onConfirm: () => {
+      onConfirm: async () => {
         setConfirmState(null)
-        if (!changeParticipant((person) => ({ ...person, wishlist: person.wishlist.filter((existing) => existing.id !== item.id) }))) return
+        if (!await changeParticipant((person) => ({ ...person, wishlist: person.wishlist.filter((existing) => existing.id !== item.id) }))) return
         if (editingItem?.id === item.id) {
           setEditingItem(null)
           setWishlistOpen(false)
@@ -341,7 +363,7 @@ export default function ExchangeDetail() {
     })
   }
 
-  const savePreferences = (values: {
+  const savePreferences = async (values: {
     city: string
     preferences: string
     note: string
@@ -352,7 +374,7 @@ export default function ExchangeDetail() {
       ? participant.exclusions
       : values.exclusions.filter((id) => id !== participant.id && validParticipantIds.has(id))
 
-    if (!changeParticipant((person) => ({
+    if (!await changeParticipant((person) => ({
       ...person,
       city: values.city.trim(),
       preferences: values.preferences.trim(),
@@ -362,7 +384,7 @@ export default function ExchangeDetail() {
     setMessage('Your gift preferences and city were saved.')
   }
 
-  const recipientItems = exchange.assignments && recipientData ? recipientData.wishlist : []
+  const recipientItems = exchange.assignments && visibleRecipientData ? visibleRecipientData.wishlist : []
   const otherParticipants = exchange.participants.filter((person) => person.id !== participant.id)
 
   return (
@@ -415,7 +437,7 @@ export default function ExchangeDetail() {
             <div className="field-row">
               <label className="field"><span>Exchange date</span><input name="date" type="date" required defaultValue={exchange.date} /></label>
               <label className="field"><span>Delivery deadline</span><input name="deadline" type="date" required defaultValue={exchange.deadline} /></label>
-              <label className="field"><span>Participant limit</span><input name="participantLimit" type="number" min={Math.max(exchange.participants.length, 2)} max="100" required defaultValue={exchange.participantLimit} /></label>
+              <label className="field"><span>Participant limit</span><input name="participantLimit" type="number" min={Math.max(exchange.participants.length, 2)} max="30" required defaultValue={exchange.participantLimit} /></label>
             </div>
             <label className="field"><span>Description</span><textarea name="description" rows={3} maxLength={500} defaultValue={exchange.description} /></label>
             <button type="submit" className="button button-primary">Save details <Check size={15} /></button>
@@ -452,10 +474,10 @@ export default function ExchangeDetail() {
                   </span>
                   {organizer && (
                     <span className="participant-wishlist-status">
-                      {person.wishlist.length ? `${person.wishlist.length} wishlist ${person.wishlist.length === 1 ? 'idea' : 'ideas'}` : 'Wishlist pending'}
+                      {person.wishlistCount ?? person.wishlist.length} wishlist {(person.wishlistCount ?? person.wishlist.length) === 1 ? 'idea' : 'ideas'}
                     </span>
                   )}
-                  {organizer && person.id !== exchange.organizerId && !exchange.assignments && (
+                  {organizer && person.id !== exchange.organizerId && (
                     <button type="button" className="icon-button danger-icon" aria-label={`Remove ${person.name}`} onClick={() => removeParticipant(person)}>
                       <Trash2 size={15} />
                     </button>
@@ -480,7 +502,7 @@ export default function ExchangeDetail() {
             <p className="section-kicker">THE SECRET DRAW</p>
             <h2>{exchange.assignments ? 'Your surprise is ready.' : 'A little mystery awaits.'}</h2>
             {exchange.assignments ? (
-              participant.revealedAt && recipientData ? (
+              participant.revealedAt && visibleRecipientData ? (
                 <div className={`revealed-recipient${justRevealed ? ' revealed-recipient--animate' : ''}`}>
                   <span className="reveal-gift reveal-gift--opened" aria-hidden="true">
                     <Gift size={25} />
@@ -488,8 +510,8 @@ export default function ExchangeDetail() {
                     <Sparkles className="reveal-sparkle reveal-sparkle--two" size={12} />
                   </span>
                   <p>Your Secret Santa recipient</p>
-                  <strong>{recipientData.name}</strong>
-                  <span className="revealed-city"><MapPin size={13} />{[recipientData.city, recipientData.country].filter(Boolean).join(', ') || 'City not set'}</span>
+                  <strong>{visibleRecipientData.name}</strong>
+                  <span className="revealed-city"><MapPin size={13} />{[visibleRecipientData.city, visibleRecipientData.country].filter(Boolean).join(', ') || 'City not set'}</span>
                   <div className="revealed-summary">
                     <span><small>BUDGET</small><strong>{money(exchange.budgetMin, exchange.currency)} – {money(exchange.budgetMax, exchange.currency)}</strong></span>
                     <span><small>DEADLINE</small><strong>{displayDate(exchange.deadline)}</strong></span>
@@ -520,22 +542,22 @@ export default function ExchangeDetail() {
                 {!exchange.registrationOpen && exchange.participants.length < 2 && <span className="draw-hint">At least 2 participants are needed before drawing.</span>}
               </div>
             )}
-            {exchange.assignments && participant.revealedAt && recipientData && (
+            {exchange.assignments && participant.revealedAt && visibleRecipientData && (
               <div className="recipient-wishlist">
-                <div className="panel-heading"><div><p className="section-kicker">A FEW GIFT IDEAS</p><h3>{recipientData.name}’s wishlist</h3></div><Heart size={17} /></div>
+                <div className="panel-heading"><div><p className="section-kicker">A FEW GIFT IDEAS</p><h3>{visibleRecipientData.name}’s wishlist</h3></div><Heart size={17} /></div>
                 {recipientItems.length ? (
                   <div className="wishlist-view-list">
                     {recipientItems.map((item) => <WishlistCard item={item} currency={exchange.currency} key={item.id} />)}
                   </div>
                 ) : (
                   <p className="subtle-copy">
-                    {recipientData.preferences || recipientData.note
+                    {visibleRecipientData.preferences || visibleRecipientData.note
                       ? 'No wishlist items added yet. Their preferences are shared below.'
-                      : `${recipientData.name} hasn’t added any wishlist items yet.`}
+                      : `${visibleRecipientData.name} hasn’t added any wishlist items yet.`}
                   </p>
                 )}
-                {recipientData.preferences && <div className="preference-note"><strong>Preferences, sizes & interests</strong><p>{recipientData.preferences}</p></div>}
-                {recipientData.note && <div className="preference-note"><strong>A note for you</strong><p>{recipientData.note}</p></div>}
+                {visibleRecipientData.preferences && <div className="preference-note"><strong>Preferences, sizes & interests</strong><p>{visibleRecipientData.preferences}</p></div>}
+                {visibleRecipientData.note && <div className="preference-note"><strong>A note for you</strong><p>{visibleRecipientData.note}</p></div>}
               </div>
             )}
           </section>

@@ -3,19 +3,18 @@ import { NavLink, useNavigate, useSearchParams } from 'react-router-dom'
 import { ArrowLeft, ArrowRight, Gift, Sparkles } from 'lucide-react'
 import PageMotion from '../components/PageMotion'
 import { useAppData } from '../services/appData'
-import { makeParticipant } from '../services/exchangeStore'
 
 export default function JoinEvent() {
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
-  const { profile, findExchangeByCode, joinExchange } = useAppData()
+  const { profile, exchanges, findExchangeByCode, joinExchange } = useAppData()
   const [code, setCode] = useState(searchParams.get('code')?.trim().toUpperCase() ?? '')
   const [city, setCity] = useState('')
   const [error, setError] = useState('')
   const [alreadyJoinedExchangeId, setAlreadyJoinedExchangeId] = useState('')
   const [joining, setJoining] = useState(false)
 
-  const submit = (event: FormEvent<HTMLFormElement>) => {
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     setError('')
     setAlreadyJoinedExchangeId('')
@@ -24,28 +23,28 @@ export default function JoinEvent() {
     const normalizedCode = code.trim().toUpperCase()
     if (!normalizedCode) return setError('Enter an invitation code to continue.')
 
-    const exchange = findExchangeByCode(normalizedCode)
-    if (!exchange) return setError('We couldn’t find an exchange with that invitation code.')
-
-    const existing = exchange.participants.find((person) => person.id === profile.id)
-    if (existing) {
-      setAlreadyJoinedExchangeId(exchange.id)
-      return setError(`You have already joined “${exchange.name}”.`)
-    }
-    if (!exchange.registrationOpen || exchange.assignments) {
-      return setError('Registration for this exchange is closed.')
-    }
-    if (exchange.participants.length >= exchange.participantLimit) {
-      return setError('This exchange has reached its participant limit.')
-    }
     const trimmedCity = city.trim()
     if (!trimmedCity) {
       return setError('Enter your city so your Secret Santa knows your location.')
     }
 
+    const existing = exchanges.find((exchange) => exchange.code === normalizedCode
+      && exchange.participants.some((person) => person.id === profile.id))
+    if (existing) {
+      setAlreadyJoinedExchangeId(existing.id)
+      return setError(`You have already joined “${existing.name}”.`)
+    }
+
     setJoining(true)
     try {
-      joinExchange(exchange.id, exchange.code, makeParticipant({ ...profile, city: trimmedCity }))
+      const preview = await findExchangeByCode(normalizedCode)
+      if (!preview.registrationOpen || preview.drawReady) {
+        throw new Error('Registration for this exchange is closed.')
+      }
+      if (preview.participantCount >= preview.participantLimit) {
+        throw new Error('This exchange has reached its participant limit.')
+      }
+      const exchange = await joinExchange(normalizedCode, trimmedCity, profile.country)
       navigate(`/events/${exchange.id}`)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'You couldn’t be added to this exchange.')
@@ -70,7 +69,7 @@ export default function JoinEvent() {
               <input
                 className="code-input"
                 required
-                maxLength={12}
+                maxLength={8}
                 value={code}
                 onChange={(event) => {
                   setCode(event.target.value.toUpperCase())

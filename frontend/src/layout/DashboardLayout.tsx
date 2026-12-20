@@ -59,7 +59,7 @@ export default function DashboardLayout({ preview = false }: DashboardLayoutProp
   const [signOutError, setSignOutError] = useState('')
   const location = useLocation()
   const navigate = useNavigate()
-  const { profile, signOut } = useAppData()
+  const { profile, signOut, authError } = useAppData()
   const closeMenu = () => setMenuOpen(false)
   const dashboardPath = preview ? '/preview/dashboard' : '/dashboard'
 
@@ -183,6 +183,7 @@ export default function DashboardLayout({ preview = false }: DashboardLayoutProp
           </div>
         </header>
         {signOutError && <p className="form-error app-action-error" role="alert">{signOutError}</p>}
+        {authError && <p className="form-error app-action-error" role="alert">{authError}</p>}
         {preview && <div className="preview-notice" role="note"><span><Eye size={15} aria-hidden="true" /> UI preview — read-only view.</span></div>}
         <AnimatePresence mode="wait">
           {preview ? (

@@ -1,579 +1,341 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { User } from '@supabase/supabase-js'
-import {
-  clearPendingGoogleAuth,
-  generateCode,
-  getGoogleDisplayName,
-  loadAppData,
-  loadExchanges,
-  saveAppData,
-  setGoogleDisplayName,
-  setPostLoginRedirect,
-  STORAGE_KEY,
-  type AppData,
-  type Exchange,
-  type Participant,
-  type Profile,
-} from './exchangeStore'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import type { AppData, Exchange, Participant, Profile } from './exchangeStore'
 import { AppDataContext, type AuthNoticeState } from './appData'
-import { getAuthConfigurationIssues, requireSupabase, setAuthSessionPersistence, supabase } from './supabase'
+import {
+  confirmEmailSignUp,
+  finishPasswordReset,
+  getAuthConfigurationIssues,
+  getCognitoProfile,
+  resendEmailSignUpCode,
+  setAuthSessionPersistence,
+  signInWithEmail as cognitoSignIn,
+  signInWithGoogle as cognitoGoogleSignIn,
+  signOutOfCognito,
+  signUpWithEmail as cognitoSignUp,
+  startPasswordReset,
+  updateCognitoDisplayName,
+} from './cognito'
+import {
+  createExchange as createRemoteExchange,
+  getAssignment as getRemoteAssignment,
+  getExchange as getRemoteExchange,
+  joinExchange as joinRemoteExchange,
+  leaveExchange as leaveRemoteExchange,
+  listExchanges,
+  lookupExchange,
+  patchExchange,
+  removeExchange as deleteRemoteExchange,
+  removeParticipant as removeRemoteParticipant,
+  revealAssignment as revealRemoteAssignment,
+  runDraw as runRemoteDraw,
+  saveMyDetails,
+  saveWishlist,
+  updateProfile as updateRemoteProfile,
+} from './exchangeApi'
+import { setPostLoginRedirect } from './exchangeStore'
+
+type UpdatableEvent = Pick<Exchange,
+  'name' | 'budgetMin' | 'budgetMax' | 'currency' | 'date' | 'deadline' | 'description' | 'city' | 'participantLimit' | 'registrationOpen'
+>
+type ParticipantUpdate = Pick<Participant, 'city' | 'country' | 'preferences' | 'note' | 'exclusions'>
+const emptyData: AppData = { profile: null, exchanges: [] }
 
 function sameValue(left: unknown, right: unknown) {
   return JSON.stringify(left) === JSON.stringify(right)
 }
 
-function isValidDraw(assignments: Record<string, string>, exchange: Exchange) {
-  const participantIds = exchange.participants.map(({ id }) => id)
-  const recipients = Object.values(assignments)
-  return participantIds.length >= 2
-    && Object.keys(assignments).length === participantIds.length
-    && participantIds.every((id) => Object.hasOwn(assignments, id))
-    && recipients.length === new Set(recipients).size
-    && participantIds.every((giver) => {
-      const recipient = assignments[giver]
-      const participant = exchange.participants.find(({ id }) => id === giver)
-      return participantIds.includes(recipient)
-        && recipient !== giver
-        && !participant?.exclusions.includes(recipient)
-    })
-}
-
-function formatOAuthError(errorCode: string, description: string) {
-  const combined = `${errorCode} ${description}`.toLowerCase()
-  if (combined.includes('access_denied') || combined.includes('cancel') || combined.includes('denied')) {
-    return 'Google sign-in was cancelled. Please try again.'
-  }
-  if (combined.includes('provider_disabled') || combined.includes('unsupported_provider')) {
-    return 'Google sign-in is not enabled in the authentication provider configuration.'
-  }
-  if (combined.includes('redirect_uri') || combined.includes('redirect')) {
-    return 'Google sign-in redirect URL is misconfigured. Check your authorized redirect URIs.'
-  }
-  if (description.trim()) {
-    return `Google sign-in failed: ${description.trim()}`
-  }
-  return 'Google sign-in could not be completed. Please try again.'
-}
-
-function extractOAuthCallbackError(): string {
-  try {
-    const url = new URL(window.location.href)
-    const hashParams = new URLSearchParams(url.hash.replace(/^#/, ''))
-    const error = url.searchParams.get('error') ?? hashParams.get('error') ?? ''
-    const errorCode = url.searchParams.get('error_code') ?? hashParams.get('error_code') ?? ''
-    const description = url.searchParams.get('error_description') ?? hashParams.get('error_description') ?? ''
-
-    if (!error && !errorCode && !description) return ''
-
-    clearPendingGoogleAuth()
-    setPostLoginRedirect(null)
-
-    url.searchParams.delete('error')
-    url.searchParams.delete('error_code')
-    url.searchParams.delete('error_description')
-    if (hashParams.has('error') || hashParams.has('error_code') || hashParams.has('error_description')) {
-      hashParams.delete('error')
-      hashParams.delete('error_code')
-      hashParams.delete('error_description')
-      const remainingHash = hashParams.toString()
-      url.hash = remainingHash ? `#${remainingHash}` : ''
-    }
-    window.history.replaceState(window.history.state, '', url.toString())
-
-    return formatOAuthError(errorCode || error, description)
-  } catch {
-    return ''
-  }
-}
-
-function profileFromUser(user: User | null, customDisplayName?: string | null): Profile | null {
-  if (!user?.id) return null
-  const metadata = user.user_metadata ?? {}
-  const metadataName = [
-    metadata.app_display_name,
-    metadata.full_name,
-    metadata.name,
-    metadata.display_name,
-  ]
-    .find((value): value is string => typeof value === 'string' && Boolean(value.trim()))
-    ?.trim()
-  const name = customDisplayName?.trim() || metadataName || user.email?.split('@')[0] || 'Secret Santa'
-  const picture = typeof metadata.avatar_url === 'string'
-    ? metadata.avatar_url
-    : typeof metadata.picture === 'string' ? metadata.picture : undefined
-
-  return {
-    id: user.id,
-    name,
-    email: user.email ?? '',
-    city: '',
-    country: '',
-    provider: user.app_metadata?.provider === 'google' ? 'google' : 'email',
-    ...(picture ? { picture } : {}),
-  }
-}
-
-function syncUserNameInExchanges(exchanges: Exchange[], userId: string, displayName: string): Exchange[] {
-  let changed = false
-  const updated = exchanges.map((exchange) => {
-    const isOrganizer = exchange.organizerId === userId && exchange.organizerName !== displayName
-    let participantChanged = false
-    const nextParticipants = exchange.participants.map((person) => {
-      if (person.id === userId && person.name !== displayName) {
-        participantChanged = true
-        return { ...person, name: displayName }
-      }
-      return person
-    })
-    if (!isOrganizer && !participantChanged) return exchange
-    changed = true
-    return {
-      ...exchange,
-      organizerName: isOrganizer ? displayName : exchange.organizerName,
-      participants: participantChanged ? nextParticipants : exchange.participants,
-    }
-  })
-  return changed ? updated : exchanges
-}
-
-function scrubRemovedParticipantExclusions(participants: Participant[], removedIds: Set<string>) {
-  if (removedIds.size === 0) return participants
-  return participants.map((person) => {
-    const filtered = person.exclusions.filter((id) => !removedIds.has(id))
-    return filtered.length === person.exclusions.length ? person : { ...person, exclusions: filtered }
-  })
-}
-
-function isParticipantUpdateAllowed(existing: Exchange, next: Exchange, userId: string) {
-  const existingUser = existing.participants.find(({ id }) => id === userId)
-  const nextUser = next.participants.find(({ id }) => id === userId)
-  if (!existingUser || !sameValue({ ...existing, participants: [] }, { ...next, participants: [] })) return false
-
-  const participantIds = existing.participants.map(({ id }) => id)
-  const nextIds = next.participants.map(({ id }) => id)
-  const leaving = nextIds.length === participantIds.length - 1 && !nextUser
-    && participantIds.filter((id) => id !== userId).every((id) => nextIds.includes(id))
-  if (leaving) {
-    if (!existing.registrationOpen || existing.assignments || existing.organizerId === userId) return false
-    const expectedOthers = scrubRemovedParticipantExclusions(
-      existing.participants.filter(({ id }) => id !== userId),
-      new Set([userId]),
-    )
-    return sameValue(expectedOthers, next.participants)
-  }
-
-  const otherParticipants = existing.participants.filter(({ id }) => id !== userId)
-  if (!sameValue(otherParticipants, next.participants.filter(({ id }) => id !== userId))) return false
-  if (!nextUser || !sameValue(existingUser.id, nextUser.id)) return false
-
-  const allowedFields: Array<keyof Participant> = existing.assignments
-    ? ['wishlist', 'preferences', 'note', 'city', 'country', 'revealedAt']
-    : ['wishlist', 'preferences', 'note', 'city', 'country', 'exclusions']
-  const stableExisting = { ...existingUser }
-  const stableNext = { ...nextUser }
-  for (const field of allowedFields) {
-    delete stableExisting[field]
-    delete stableNext[field]
-  }
-  if (!sameValue(stableExisting, stableNext)) return false
-  if (existing.assignments) {
-    if (existingUser.revealedAt && nextUser.revealedAt !== existingUser.revealedAt) return false
-    return true
-  }
-  return nextUser.exclusions.every((id) => id !== userId && existing.participants.some((person) => person.id === id))
+function errorMessage(error: unknown, fallback: string) {
+  return error instanceof Error && error.message ? error.message : fallback
 }
 
 export function AppDataProvider({ children }: { children: ReactNode }) {
-  const [authError, setAuthError] = useState(extractOAuthCallbackError)
-  const [authNotice, setAuthNotice] = useState<AuthNoticeState | null>(null)
-  const [isPasswordRecovery, setIsPasswordRecovery] = useState(false)
-  const [data, setData] = useState<AppData>(loadAppData)
+  const [data, setData] = useState<AppData>(emptyData)
   const dataRef = useRef(data)
-  const [authReady, setAuthReady] = useState(!supabase)
+  const [authReady, setAuthReady] = useState(false)
+  const [authError, setAuthError] = useState('')
+  const [authNotice, setAuthNotice] = useState<AuthNoticeState | null>(null)
+
+  const commit = useCallback((next: AppData) => {
+    dataRef.current = next
+    setData(next)
+  }, [])
+
+  const refreshExchanges = useCallback(async (profile = dataRef.current.profile) => {
+    if (!profile) return []
+    const exchanges = await listExchanges()
+    commit({ profile, exchanges })
+    return exchanges
+  }, [commit])
+
+  const replaceExchange = useCallback((exchange: Exchange) => {
+    const current = dataRef.current
+    const found = current.exchanges.some((item) => item.id === exchange.id)
+    commit({
+      ...current,
+      exchanges: found
+        ? current.exchanges.map((item) => item.id === exchange.id ? exchange : item)
+        : [exchange, ...current.exchanges],
+    })
+  }, [commit])
+
+  const refreshSignedInState = useCallback(async () => {
+    const profile = await getCognitoProfile()
+    if (!profile) {
+      commit(emptyData)
+      return
+    }
+    commit({ profile, exchanges: [] })
+    try {
+      await refreshExchanges(profile)
+      setAuthError('')
+    } catch (error) {
+      setAuthError(errorMessage(error, 'Your account is signed in, but the exchange service could not be reached.'))
+    }
+  }, [commit, refreshExchanges])
+
+  useEffect(() => {
+    let active = true
+    const restore = async () => {
+      try {
+        const profile = await getCognitoProfile()
+        if (!active) return
+        if (!profile) {
+          commit(emptyData)
+        } else {
+          commit({ profile, exchanges: [] })
+          try {
+            const exchanges = await listExchanges()
+            if (active) commit({ profile, exchanges })
+          } catch (error) {
+            if (active) setAuthError(errorMessage(error, 'The exchange service could not be reached.'))
+          }
+        }
+      } catch {
+        if (active && getAuthConfigurationIssues().length) {
+          setAuthError('Add the Cognito user pool settings and backend API URL to frontend/.env.')
+        }
+      } finally {
+        if (active) setAuthReady(true)
+      }
+    }
+    void restore()
+    return () => { active = false }
+  }, [commit])
 
   const clearAuthError = useCallback(() => {
     setAuthError('')
     setAuthNotice(null)
   }, [])
 
-  useEffect(() => {
-    const onStorage = (event: StorageEvent) => {
-      if (event.key !== STORAGE_KEY) return
-      const next: AppData = {
-        profile: dataRef.current.profile,
-        exchanges: loadExchanges(),
-      }
-      dataRef.current = next
-      setData(next)
-    }
-    window.addEventListener('storage', onStorage)
-    return () => window.removeEventListener('storage', onStorage)
-  }, [])
-
-  useEffect(() => {
-    if (!supabase) return
-    const client = supabase
-
-    let active = true
-    let sessionResolved = false
-
-    const syncUser = (user: User | null) => {
-      if (!active) return
-      if (user) {
-        const isGoogleUser = user.app_metadata?.provider === 'google'
-        const metadata = user.user_metadata ?? {}
-        const customName = isGoogleUser ? getGoogleDisplayName(user.id) : null
-        const googleAccountName = isGoogleUser
-          ? [metadata.app_display_name, customName, metadata.full_name, metadata.name, metadata.display_name, user.email?.split('@')[0]]
-            .find((value): value is string => typeof value === 'string' && Boolean(value.trim()))
-            ?.trim()
-          : undefined
-
-        if (isGoogleUser && googleAccountName
-          && (!metadata.app_display_name || metadata.secret_santa_registered !== true)) {
-          void client.auth.updateUser({
-            data: {
-              app_display_name: googleAccountName,
-              full_name: googleAccountName,
-              secret_santa_registered: true,
-            },
-          }).catch(() => {
-            // The Google profile still supplies a name if metadata sync is unavailable.
-          })
-        }
-
-        const resolvedProfile = profileFromUser(user, customName)
-        let currentExchanges = loadExchanges()
-        if (resolvedProfile) {
-          const synced = syncUserNameInExchanges(currentExchanges, user.id, resolvedProfile.name)
-          if (synced !== currentExchanges) {
-            currentExchanges = synced
-            saveAppData({ profile: null, exchanges: synced })
-          }
-        }
-        const next: AppData = {
-          exchanges: currentExchanges,
-          profile: resolvedProfile,
-        }
-        dataRef.current = next
-        setData(next)
-        setAuthError('')
-        setAuthNotice(null)
-      } else {
-        const next: AppData = {
-          exchanges: loadExchanges(),
-          profile: null,
-        }
-        dataRef.current = next
-        setData(next)
-      }
-      sessionResolved = true
-      setAuthReady(true)
-    }
-
-    const { data: { subscription } } = client.auth.onAuthStateChange((event, session) => {
-      if (event === 'PASSWORD_RECOVERY') setIsPasswordRecovery(true)
-      syncUser(session?.user ?? null)
-    })
-
-    void client.auth.initialize()
-      .then(async ({ error: initError }) => {
-        if (!active) return
-        if (initError) {
-          console.error('Could not complete OAuth callback initialization.', initError)
-          clearPendingGoogleAuth()
-          setPostLoginRedirect(null)
-          setAuthError((current) => current || formatOAuthError(initError.code ?? '', initError.message))
-        }
-        const { data: sessionData, error } = await client.auth.getSession()
-        if (!active) return
-        if (error) {
-          console.error('Could not restore the Supabase session.', error)
-          setAuthError((current) => current || formatOAuthError(error.code ?? '', error.message))
-        }
-        if (!sessionResolved) {
-          syncUser(sessionData.session?.user ?? null)
-        }
-      })
-      .catch((error: unknown) => {
-        if (!active) return
-        console.error('Could not restore the Supabase session.', error)
-        clearPendingGoogleAuth()
-        setPostLoginRedirect(null)
-        setAuthError((current) => current || 'Google sign-in could not be completed. Please try again.')
-        if (!sessionResolved) syncUser(null)
-      })
-
-    return () => {
-      active = false
-      subscription.unsubscribe()
-    }
-  }, [])
-
-  const commit = useCallback((next: AppData) => {
-    saveAppData(next)
-    dataRef.current = next
-    setData(next)
-  }, [])
-
   const signInWithGoogle = useCallback(async (redirectPath?: string) => {
     setAuthSessionPersistence(true)
-    const issues = getAuthConfigurationIssues()
-    if (issues.length > 0) {
-      console.warn('Google OAuth environment configuration is incomplete:', issues)
-    }
-    const client = requireSupabase()
-    clearPendingGoogleAuth()
     setPostLoginRedirect(redirectPath ?? null)
     try {
-      const { data: oauthData, error } = await client.auth.signInWithOAuth({
-        provider: 'google',
-        options: {
-          redirectTo: `${window.location.origin}/dashboard`,
-          queryParams: { prompt: 'select_account' },
-        },
-      })
-      if (error) throw error
-      if (!oauthData?.url) {
-        throw new Error('Could not start Google authentication.')
-      }
+      await cognitoGoogleSignIn()
     } catch (error) {
-      clearPendingGoogleAuth()
       setPostLoginRedirect(null)
       throw error
     }
   }, [])
 
   const signInWithEmail = useCallback(async (email: string, password: string) => {
-    const client = requireSupabase()
     setAuthSessionPersistence(true)
-    const { error } = await client.auth.signInWithPassword({ email: email.trim(), password })
-    if (error) throw error
-    setIsPasswordRecovery(false)
-  }, [])
+    await cognitoSignIn(email, password)
+    setAuthNotice(null)
+    await refreshSignedInState()
+  }, [refreshSignedInState])
 
   const signUpWithEmail = useCallback(async (name: string, email: string, password: string) => {
-    const client = requireSupabase()
     setAuthSessionPersistence(true)
-    const { data: signupData, error } = await client.auth.signUp({
-      email: email.trim(),
-      password,
-      options: {
-        data: {
-          app_display_name: name.trim(),
-          full_name: name.trim(),
-          secret_santa_registered: true,
-        },
-        emailRedirectTo: `${window.location.origin}/login`,
-      },
-    })
-    if (error) throw error
-    if (!signupData.user?.identities?.length) {
-      const duplicateError = new Error('An account with this email already exists.')
-      Object.assign(duplicateError, { code: 'email_exists' })
-      throw duplicateError
-    }
-    return !signupData.session
+    return cognitoSignUp(name, email, password)
+  }, [])
+
+  const confirmSignUp = useCallback(async (email: string, code: string, password: string) => {
+    await confirmEmailSignUp(email, code)
+    await cognitoSignIn(email, password)
+    await refreshSignedInState()
+  }, [refreshSignedInState])
+
+  const resendSignUpCode = useCallback(async (email: string) => {
+    await resendEmailSignUpCode(email)
   }, [])
 
   const sendPasswordReset = useCallback(async (email: string) => {
-    const client = requireSupabase()
-    const { error } = await client.auth.resetPasswordForEmail(email.trim(), {
-      redirectTo: `${window.location.origin}/reset-password`,
-    })
-    if (error) throw error
+    await startPasswordReset(email)
   }, [])
 
-  const updatePassword = useCallback(async (password: string) => {
-    const client = requireSupabase()
-    const { error } = await client.auth.updateUser({ password })
-    if (error) throw error
-    const { error: signOutError } = await client.auth.signOut()
-    if (signOutError) throw signOutError
-    setIsPasswordRecovery(false)
-  }, [])
+  const updatePassword = useCallback(async (email: string, code: string, password: string) => {
+    await finishPasswordReset(email, code, password)
+    try { await signOutOfCognito() } catch { /* The password change has already succeeded. */ }
+    commit(emptyData)
+  }, [commit])
 
   const updateDisplayName = useCallback(async (name: string) => {
-    const trimmedName = name.trim()
-    if (trimmedName.length < 2 || trimmedName.length > 60) {
+    const trimmed = name.trim()
+    if (trimmed.length < 2 || trimmed.length > 60) {
       throw new Error('Your name must be between 2 and 60 characters.')
     }
-    const client = requireSupabase()
-    const currentProfile = dataRef.current.profile
-    if (!currentProfile) throw new Error('Sign in to update your profile.')
-    const { data: updatedData, error } = await client.auth.updateUser({
-      data: {
-        app_display_name: trimmedName,
-        full_name: trimmedName,
-      },
-    })
-    if (error) throw error
-    const updatedProfile = profileFromUser(updatedData.user, trimmedName)
-    if (!updatedProfile) throw new Error('Your profile could not be refreshed. Please sign in again.')
-    if (updatedProfile.provider === 'google') setGoogleDisplayName(updatedProfile.id, trimmedName)
-    const renamedExchanges = syncUserNameInExchanges(loadExchanges(), updatedProfile.id, trimmedName)
-    commit({ profile: updatedProfile, exchanges: renamedExchanges })
+    const profile = dataRef.current.profile
+    if (!profile) throw new Error('Sign in to update your profile.')
+    await updateCognitoDisplayName(trimmed)
+    await updateRemoteProfile(trimmed)
+    const updatedProfile: Profile = { ...profile, name: trimmed }
+    const exchanges = (await listExchanges()).map((exchange) => ({
+      ...exchange,
+      organizerName: exchange.organizerId === profile.id ? trimmed : exchange.organizerName,
+      participants: exchange.participants.map((person) => person.id === profile.id ? { ...person, name: trimmed } : person),
+    }))
+    commit({ profile: updatedProfile, exchanges })
   }, [commit])
 
   const signOut = useCallback(async () => {
-    clearPendingGoogleAuth()
     setPostLoginRedirect(null)
-
-    if (supabase) {
-      const { error } = await supabase.auth.signOut()
-      if (error) throw error
-    }
-    const next: AppData = {
-      profile: null,
-      exchanges: loadExchanges(),
-    }
-    dataRef.current = next
-    setData(next)
+    await signOutOfCognito()
+    commit(emptyData)
     setAuthError('')
     setAuthNotice(null)
-    setIsPasswordRecovery(false)
-  }, [])
-
-  const createExchange = useCallback((exchange: Exchange) => {
-    const currentExchanges = loadExchanges()
-    const profile = dataRef.current.profile
-    if (!profile || exchange.organizerId !== profile.id || !exchange.participants.some(({ id }) => id === profile.id)) {
-      throw new Error('Only the signed-in organizer can create this exchange.')
-    }
-    if (currentExchanges.some((item) => item.code === exchange.code)) {
-      throw new Error('This invitation code is already in use. Try creating the exchange again.')
-    }
-    commit({ profile, exchanges: [exchange, ...currentExchanges] })
   }, [commit])
 
-  const generateInvitationCode = useCallback(() => (
-    generateCode(loadExchanges().map((exchange) => exchange.code))
-  ), [])
-
-  const findExchangeByCode = useCallback((code: string) => {
-    if (!dataRef.current.profile) return undefined
-    const normalized = code.trim().toUpperCase()
-    if (!normalized) return undefined
-    return loadExchanges().find((exchange) => exchange.code === normalized)
-  }, [])
-
-  const joinExchange = useCallback((id: string, invitationCode: string, participant: Participant) => {
-    const currentExchanges = loadExchanges()
+  const createExchange = useCallback(async (exchange: Exchange) => {
     const profile = dataRef.current.profile
-    const exchange = currentExchanges.find((item) => item.id === id)
-    if (!profile || participant.id !== profile.id || !exchange
-      || exchange.code !== invitationCode.trim().toUpperCase()) {
-      throw new Error('This invitation could not be verified.')
-    }
-    if (exchange.participants.some(({ id: participantId }) => participantId === profile.id)) {
-      throw new Error('You have already joined this exchange.')
-    }
-    if (!exchange.registrationOpen || exchange.assignments) {
-      throw new Error('Registration for this exchange is closed.')
-    }
-    if (exchange.participants.length >= exchange.participantLimit) {
-      throw new Error('This exchange has reached its participant limit.')
-    }
-    commit({
-      profile,
-      exchanges: currentExchanges.map((item) => item.id === id
-        ? { ...item, participants: [...item.participants, participant] }
-        : item),
+    if (!profile) throw new Error('Sign in before creating an exchange.')
+    const created = await createRemoteExchange({
+      name: exchange.name,
+      budgetMin: exchange.budgetMin,
+      budgetMax: exchange.budgetMax,
+      currency: exchange.currency,
+      date: exchange.date,
+      deadline: exchange.deadline,
+      description: exchange.description,
+      city: exchange.city,
+      participantLimit: exchange.participantLimit,
+      organizerCity: exchange.participants.find((person) => person.id === profile.id)?.city ?? '',
     })
-  }, [commit])
+    replaceExchange(created)
+    return created
+  }, [replaceExchange])
 
-  const updateExchange = useCallback((id: string, update: (exchange: Exchange) => Exchange) => {
-    const currentExchanges = loadExchanges()
+  const findExchangeByCode = useCallback(async (code: string) => lookupExchange(code), [])
+
+  const joinExchange = useCallback(async (code: string, city: string, country: string) => {
+    const exchange = await joinRemoteExchange(code, city, country)
+    replaceExchange(exchange)
+    return exchange
+  }, [replaceExchange])
+
+  const updateExchange = useCallback(async (id: string, update: (exchange: Exchange) => Exchange) => {
+    const current = dataRef.current.exchanges.find((exchange) => exchange.id === id)
     const profile = dataRef.current.profile
-    const existing = currentExchanges.find((exchange) => exchange.id === id)
-    if (!profile || !existing || (
-      existing.organizerId !== profile.id
-      && !existing.participants.some(({ id: participantId }) => participantId === profile.id)
-    )) throw new Error('This exchange is not available to your account.')
-
-    let next = update(existing)
-    if (next.id !== existing.id || next.organizerId !== existing.organizerId || next.code !== existing.code) {
+    if (!current || !profile) throw new Error('This exchange is not available to your account.')
+    const next = update(current)
+    if (next.id !== current.id || next.organizerId !== current.organizerId || next.code !== current.code) {
       throw new Error('The exchange owner and invitation code cannot be changed.')
     }
-    const organizer = existing.organizerId === profile.id
+    let refreshed = current
 
-    if (!existing.assignments && next.participants.length < existing.participants.length) {
-      const nextParticipantIds = new Set(next.participants.map(({ id: personId }) => personId))
-      const removedIds = new Set(
-        existing.participants.map(({ id: personId }) => personId).filter((personId) => !nextParticipantIds.has(personId)),
-      )
-      next = {
-        ...next,
-        participants: scrubRemovedParticipantExclusions(next.participants, removedIds),
+    if (!current.assignments && next.assignments) {
+      await runRemoteDraw(id)
+      refreshed = await getRemoteExchange(id)
+      replaceExchange(refreshed)
+      return
+    }
+
+    const eventFields: (keyof UpdatableEvent)[] = [
+      'name', 'budgetMin', 'budgetMax', 'currency', 'date', 'deadline', 'description', 'city', 'participantLimit', 'registrationOpen',
+    ]
+    const eventPatch: Partial<UpdatableEvent> = {}
+    for (const field of eventFields) {
+      if (!sameValue(current[field], next[field])) Object.assign(eventPatch, { [field]: next[field] })
+    }
+    if (Object.keys(eventPatch).length) refreshed = await patchExchange(id, eventPatch)
+
+    const nextIds = new Set(next.participants.map((person) => person.id))
+    const removed = current.participants.filter((person) => !nextIds.has(person.id))
+    for (const person of removed) {
+      await removeRemoteParticipant(id, person.id)
+      refreshed = await getRemoteExchange(id)
+    }
+
+    const currentPerson = current.participants.find((person) => person.id === profile.id)
+    const nextPerson = next.participants.find((person) => person.id === profile.id)
+    if (currentPerson && nextPerson) {
+      if (!sameValue(currentPerson.wishlist, nextPerson.wishlist)) {
+        refreshed = await saveWishlist(id, nextPerson.wishlist)
+      }
+      const fields: (keyof ParticipantUpdate)[] = ['city', 'country', 'preferences', 'note', 'exclusions']
+      const detailPatch: Partial<ParticipantUpdate> = {}
+      for (const field of fields) {
+        if (!sameValue(currentPerson[field], nextPerson[field])) Object.assign(detailPatch, { [field]: nextPerson[field] })
+      }
+      if (Object.keys(detailPatch).length) {
+        const candidate = { ...currentPerson, ...detailPatch } as ParticipantUpdate
+        refreshed = await saveMyDetails(id, candidate)
+      }
+      if (currentPerson.revealedAt !== nextPerson.revealedAt) {
+        throw new Error('Use the private reveal action to open your recipient.')
       }
     }
+    if (refreshed === current) refreshed = await getRemoteExchange(id)
+    replaceExchange(refreshed)
+  }, [replaceExchange])
 
-    if (!organizer && !isParticipantUpdateAllowed(existing, next, profile.id)) {
-      throw new Error('You can only update your own participant details.')
-    }
-    if (existing.assignments && !sameValue(existing.assignments, next.assignments)) {
-      throw new Error('A completed draw cannot be changed or repeated.')
-    }
-    if (existing.assignments && !sameValue(existing.participants, next.participants)
-      && !isParticipantUpdateAllowed(existing, next, profile.id)) {
-      throw new Error('Participant roster, exclusions, and exchange settings cannot be changed after the draw.')
-    }
-    if (existing.assignments && !sameValue({ ...existing, participants: [] }, { ...next, participants: [] })) {
-      throw new Error('Exchange settings cannot be changed after the draw.')
-    }
-    if (next.assignments && !existing.assignments) {
-      if (!organizer || existing.registrationOpen || next.registrationOpen || !isValidDraw(next.assignments, next)) {
-        throw new Error('The draw is not eligible to be completed.')
-      }
-    }
-    commit({
-      profile,
-      exchanges: currentExchanges.map((exchange) => exchange.id === id ? next : exchange),
-    })
+  const deleteExchange = useCallback(async (id: string) => {
+    await deleteRemoteExchange(id)
+    const current = dataRef.current
+    commit({ ...current, exchanges: current.exchanges.filter((exchange) => exchange.id !== id) })
   }, [commit])
 
-  const deleteExchange = useCallback((id: string) => {
-    const currentExchanges = loadExchanges()
-    const profile = dataRef.current.profile
-    const existing = currentExchanges.find((exchange) => exchange.id === id)
-    if (!profile || !existing || existing.organizerId !== profile.id) {
-      throw new Error('Only the exchange creator can delete this exchange.')
-    }
-    commit({
-      profile,
-      exchanges: currentExchanges.filter((exchange) => exchange.id !== id),
-    })
+  const removeParticipant = useCallback(async (id: string, participantId: string) => {
+    const exchange = await removeRemoteParticipant(id, participantId)
+    replaceExchange(exchange)
+  }, [replaceExchange])
+
+  const leaveExchange = useCallback(async (id: string) => {
+    await leaveRemoteExchange(id)
+    const current = dataRef.current
+    commit({ ...current, exchanges: current.exchanges.filter((exchange) => exchange.id !== id) })
   }, [commit])
 
-  const visibleData = useMemo(() => ({
-    ...data,
-    exchanges: data.profile
-      ? data.exchanges.filter((exchange) => exchange.organizerId === data.profile?.id
-        || exchange.participants.some(({ id }) => id === data.profile?.id))
-      : [],
-  }), [data])
+  const startDraw = useCallback(async (id: string) => {
+    replaceExchange(await runRemoteDraw(id))
+  }, [replaceExchange])
+
+  const getAssignment = useCallback(async (id: string) => getRemoteAssignment(id), [])
+
+  const revealAssignment = useCallback(async (id: string) => {
+    const result = await revealRemoteAssignment(id)
+    replaceExchange(await getRemoteExchange(id))
+    return result
+  }, [replaceExchange])
+
+  const visibleData = data
 
   return (
     <AppDataContext.Provider value={{
       ...visibleData,
       authReady,
-      isPasswordRecovery,
       authError,
       authNotice,
       clearAuthError,
       signInWithGoogle,
       signInWithEmail,
       signUpWithEmail,
+      confirmSignUp,
+      resendSignUpCode,
       sendPasswordReset,
       updatePassword,
       updateDisplayName,
       signOut,
       createExchange,
-      generateInvitationCode,
       findExchangeByCode,
       joinExchange,
       updateExchange,
       deleteExchange,
+      removeParticipant,
+      leaveExchange,
+      startDraw,
+      getAssignment,
+      revealAssignment,
     }}>
       {children}
     </AppDataContext.Provider>
