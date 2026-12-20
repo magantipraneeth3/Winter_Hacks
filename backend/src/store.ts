@@ -1,848 +1,422 @@
 import { randomInt, randomUUID } from 'node:crypto'
-import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
-import {
-  DeleteCommand,
-  DynamoDBDocumentClient,
-  GetCommand,
-  PutCommand,
-  QueryCommand,
-  TransactWriteCommand,
-  UpdateCommand,
-} from '@aws-sdk/lib-dynamodb'
+import type { PoolClient } from 'pg'
+import { inTransaction, pool } from './database'
+import { ApiError, fail } from './errors'
 import { generateAssignments, type MatchParticipant } from './matching'
 
-const tableName = process.env.TABLE_NAME
-if (!tableName) throw new Error('TABLE_NAME is required.')
-
-const database = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
-  marshallOptions: { removeUndefinedValues: true },
-})
-
-type DbItem = Record<string, any> & { PK: string; SK: string }
-type EventStatus = 'OPEN' | 'CLOSED' | 'DRAWN' | 'DELETING'
-type Identity = { id: string; email: string; name: string }
-type EventMeta = DbItem & {
-  entity: 'EXCHANGE'
-  id: string
-  code: string
-  name: string
-  organizerId: string
-  organizerName: string
-  organizerEmail: string
-  budgetMin: number
-  budgetMax: number
-  currency: 'INR' | 'USD' | 'EUR' | 'GBP'
-  date: string
-  deadline: string
-  description: string
-  city: string
-  participantLimit: number
-  participantCount: number
-  status: EventStatus
-  drawVersion?: number
-  createdAt: string
+type Input = Record<string, unknown>
+type WishlistItem = { id: string; name: string; url: string; price: string; description: string }
+type ParticipantRow = {
+  user_id: string; name: string; email: string; city: string; country: string; joined_at: string
+  exclusions: string[]; wishlist: WishlistItem[]; preferences: string; note: string; revealed_at: string | null
+  wishlist_count: number
 }
-type ParticipantItem = DbItem & {
-  entity: 'PARTICIPANT'
-  id: string
-  name: string
-  email: string
-  city: string
-  country: string
-  joinedAt: string
-  exclusions: string[]
-  wishlist: Array<{ id: string; name: string; url: string; price: string; description: string }>
-  preferences: string
-  note: string
-  revealedAt?: string
-  GSI1PK: string
-  GSI1SK: string
-}
-type AssignmentItem = DbItem & {
-  entity: 'ASSIGNMENT'
-  giverId: string
-  recipientId: string
-  drawVersion: number
-  revealedAt?: string
+type ExchangeRow = {
+  id: string; code: string; name: string; organizer_id: string; organizer_name: string; organizer_email: string
+  budget_min: string; budget_max: string; currency: string; exchange_date: string; deadline: string
+  description: string; city: string; participant_limit: number; participant_count: number
+  status: 'OPEN' | 'CLOSED' | 'DRAWN'; draw_version: number | null; created_at: string
 }
 
-export class ApiError extends Error {
-  constructor(readonly statusCode: number, readonly code: string, message: string) {
-    super(message)
-    this.name = 'ApiError'
-  }
+const currencies = ['INR', 'USD', 'EUR', 'GBP']
+const exchangeSelect = `
+  SELECT e.*, owner.name AS organizer_name, owner.email AS organizer_email,
+    count(p.user_id)::integer AS participant_count
+  FROM exchanges e
+  JOIN users owner ON owner.id = e.organizer_id
+  LEFT JOIN participants p ON p.exchange_id = e.id
+`
+
+function object(value: unknown): Input { return value && typeof value === 'object' && !Array.isArray(value) ? value as Input : {} }
+function string(value: unknown, label: string, min: number, max: number, blank = false) {
+  if (typeof value !== 'string') fail(400, 'invalid_input', `${label} must be text.`)
+  const result = value.trim()
+  if ((!blank && result.length < min) || result.length > max) fail(400, 'invalid_input', `${label} must be ${min} to ${max} characters.`)
+  return result
 }
-
-const eventPk = (id: string) => `EXCHANGE#${id}`
-const memberSk = (id: string) => `PARTICIPANT#${id}`
-const assignmentSk = (id: string) => `ASSIGNMENT#${id}`
-const codePk = (code: string) => `INVITE#${code}`
-
-function fail(status: number, code: string, message: string): never {
-  throw new ApiError(status, code, message)
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-}
-
-function asObject(value: unknown): Record<string, unknown> {
-  return isObject(value) ? value : {}
-}
-
-function stringValue(value: unknown, field: string, min: number, max: number, allowBlank = false) {
-  if (typeof value !== 'string') fail(400, 'invalid_input', `${field} must be text.`)
-  const text = value.trim()
-  if ((!allowBlank && text.length < min) || text.length > max) {
-    fail(400, 'invalid_input', `${field} must be ${min} to ${max} characters.`)
-  }
-  return text
-}
-
-function numberValue(value: unknown, field: string, min: number, max: number) {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
-    fail(400, 'invalid_input', `${field} must be a number from ${min} to ${max}.`)
-  }
+function number(value: unknown, label: string, min: number, max: number) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) fail(400, 'invalid_input', `${label} must be a number from ${min} to ${max}.`)
   return value
 }
-
-function dateValue(value: unknown, field: string) {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(Date.parse(`${value}T12:00:00Z`))) {
-    fail(400, 'invalid_input', `${field} must be a valid calendar date.`)
-  }
+function date(value: unknown, label: string) {
+  if (typeof value !== 'string' || !/^\\d{4}-\\d{2}-\\d{2}$/.test(value)) fail(400, 'invalid_input', `${label} must be a valid date.`)
+  const parsed = new Date(`${value}T00:00:00.000Z`)
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value) fail(400, 'invalid_input', `${label} must be a valid date.`)
   return value
 }
-
-function eventInput(input: Record<string, unknown>) {
-  const name = stringValue(input.name, 'Exchange name', 3, 80)
-  const budgetMin = numberValue(input.budgetMin, 'Minimum budget', 1, 1_000_000)
-  const budgetMax = numberValue(input.budgetMax, 'Maximum budget', budgetMin, 1_000_000)
-  const currency = input.currency
-  if (!['INR', 'USD', 'EUR', 'GBP'].includes(String(currency))) {
-    fail(400, 'invalid_input', 'Choose a supported currency.')
-  }
-  const date = dateValue(input.date, 'Exchange date')
-  const deadline = dateValue(input.deadline, 'Gift deadline')
-  if (deadline > date) fail(400, 'invalid_input', 'Gift deadline must be on or before the exchange date.')
-  const description = stringValue(input.description ?? '', 'Description', 0, 500, true)
-  const city = stringValue(input.city, 'Location', 2, 100)
-  const participantLimit = numberValue(input.participantLimit, 'Participant limit', 2, 30)
+function eventInput(input: Input) {
+  const name = string(input.name, 'Exchange name', 3, 80)
+  const budgetMin = number(input.budgetMin, 'Minimum budget', 1, 1_000_000)
+  const budgetMax = number(input.budgetMax, 'Maximum budget', budgetMin, 1_000_000)
+  const currency = string(input.currency, 'Currency', 3, 3)
+  if (!currencies.includes(currency)) fail(400, 'invalid_input', 'Choose a supported currency.')
+  const exchangeDate = date(input.date, 'Exchange date')
+  const deadline = date(input.deadline, 'Gift deadline')
+  if (deadline > exchangeDate) fail(400, 'invalid_input', 'Gift deadline must be on or before the exchange date.')
+  const description = string(input.description ?? '', 'Description', 0, 500, true)
+  const city = string(input.city, 'Location', 2, 100)
+  const participantLimit = number(input.participantLimit, 'Participant limit', 2, 30)
   if (!Number.isInteger(participantLimit)) fail(400, 'invalid_input', 'Participant limit must be a whole number.')
-  return { name, budgetMin, budgetMax, currency: currency as EventMeta['currency'], date, deadline, description, city, participantLimit }
+  const organizerCity = string(input.organizerCity ?? '', 'Your city', 0, 100, true)
+  return { name, budgetMin, budgetMax, currency, exchangeDate, deadline, description, city, participantLimit, organizerCity }
 }
-
-function profileName(identity: Identity) {
-  return identity.name.trim() || identity.email.split('@')[0] || 'Secret Santa'
-}
-
-function participantItem(eventId: string, identity: Identity, input: { city?: string; country?: string } = {}): ParticipantItem {
-  return {
-    PK: eventPk(eventId),
-    SK: memberSk(identity.id),
-    entity: 'PARTICIPANT',
-    id: identity.id,
-    name: profileName(identity),
-    email: identity.email,
-    city: typeof input.city === 'string' ? input.city.trim().slice(0, 100) : '',
-    country: typeof input.country === 'string' ? input.country.trim().slice(0, 100) : '',
-    joinedAt: new Date().toISOString(),
-    exclusions: [],
-    wishlist: [],
-    preferences: '',
-    note: '',
-    GSI1PK: `USER#${identity.id}`,
-    GSI1SK: `EXCHANGE#${eventId}`,
-  }
-}
-
-async function getItem(PK: string, SK: string) {
-  const result = await database.send(new GetCommand({
-    TableName: tableName,
-    Key: { PK, SK },
-    ConsistentRead: true,
-  }))
-  return result.Item as DbItem | undefined
-}
-
-async function getMeta(id: string) {
-  const item = await getItem(eventPk(id), 'META') as EventMeta | undefined
-  if (!item) fail(404, 'exchange_not_found', 'This exchange was not found.')
-  if (item.status === 'DELETING') fail(410, 'exchange_unavailable', 'This exchange is no longer available.')
-  return item
-}
-
-async function getEventItems(id: string) {
-  const items: DbItem[] = []
-  let cursor: Record<string, unknown> | undefined
-  do {
-    const result = await database.send(new QueryCommand({
-      TableName: tableName,
-      KeyConditionExpression: 'PK = :pk',
-      ExpressionAttributeValues: { ':pk': eventPk(id) },
-      ConsistentRead: true,
-      ExclusiveStartKey: cursor,
-    }))
-    items.push(...(result.Items as DbItem[] ?? []))
-    cursor = result.LastEvaluatedKey as Record<string, unknown> | undefined
-  } while (cursor)
-  return items
-}
-
-function eventParticipants(items: DbItem[]) {
-  return items.filter((item) => item.entity === 'PARTICIPANT') as ParticipantItem[]
-}
-
-function eventAssignments(items: DbItem[]) {
-  return items.filter((item) => item.entity === 'ASSIGNMENT') as AssignmentItem[]
-}
-
-function publicParticipant(person: ParticipantItem, own = false) {
-  const base = {
-    id: person.id,
-    name: person.name,
-    city: person.city,
-    country: person.country,
-    joinedAt: person.joinedAt,
-  }
-  if (!own) return { ...base, exclusions: [], wishlist: [], wishlistCount: person.wishlist.length, preferences: '', note: '' }
-  return {
-    ...base,
-    email: person.email,
-    exclusions: person.exclusions,
-    wishlist: person.wishlist,
-    wishlistCount: person.wishlist.length,
-    preferences: person.preferences,
-    note: person.note,
-    ...(person.revealedAt ? { revealedAt: person.revealedAt } : {}),
-  }
-}
-
-function publicExchange(meta: EventMeta, participants: ParticipantItem[], viewerId: string) {
-  const own = participants.find((person) => person.id === viewerId)
-  if (!own) fail(403, 'not_a_participant', 'Join this exchange to view its details.')
-  return {
-    id: meta.id,
-    code: meta.organizerId === viewerId ? meta.code : '',
-    name: meta.name,
-    organizerId: meta.organizerId,
-    organizerName: meta.organizerName,
-    budgetMin: meta.budgetMin,
-    budgetMax: meta.budgetMax,
-    currency: meta.currency,
-    date: meta.date,
-    deadline: meta.deadline,
-    description: meta.description,
-    city: meta.city,
-    participantLimit: meta.participantLimit,
-    participantCount: meta.participantCount,
-    registrationOpen: meta.status === 'OPEN',
-    drawReady: Boolean(meta.drawVersion),
-    drawVersion: meta.drawVersion ?? null,
-    createdAt: meta.createdAt,
-    participants: participants.map((person) => publicParticipant(person, person.id === viewerId)),
-  }
-}
-
-export async function getExchange(id: string, viewerId: string) {
-  const [meta, items] = await Promise.all([getMeta(id), getEventItems(id)])
-  return publicExchange(meta, eventParticipants(items), viewerId)
-}
-
-export async function listExchanges(viewerId: string) {
-  const result = await database.send(new QueryCommand({
-    TableName: tableName,
-    IndexName: 'ByMember',
-    KeyConditionExpression: 'GSI1PK = :user',
-    ExpressionAttributeValues: { ':user': `USER#${viewerId}` },
-  }))
-  const memberships = result.Items as ParticipantItem[] ?? []
-  const uniqueIds = [...new Set(memberships.map((person) => person.PK.replace(/^EXCHANGE#/, '')))]
-  const exchanges = await Promise.all(uniqueIds.map(async (id) => {
-    try {
-      return await getExchange(id, viewerId)
-    } catch (error) {
-      if (error instanceof ApiError && error.statusCode === 404) return null
-      throw error
-    }
-  }))
-  return exchanges.filter(Boolean).sort((a, b) => String(b?.createdAt).localeCompare(String(a?.createdAt)))
-}
-
-export async function lookupInvitation(codeInput: unknown) {
-  const code = typeof codeInput === 'string' ? codeInput.trim().toUpperCase() : ''
-  if (!/^[A-HJ-NP-Z2-9]{8}$/.test(code)) fail(404, 'invitation_not_found', 'We could not find that invitation code.')
-  const invite = await getItem(codePk(code), 'LOOKUP')
-  if (!invite || typeof invite.eventId !== 'string') fail(404, 'invitation_not_found', 'We could not find that invitation code.')
-  const meta = await getMeta(invite.eventId)
-  return {
-    id: meta.id,
-    code: meta.code,
-    name: meta.name,
-    organizerName: meta.organizerName,
-    city: meta.city,
-    date: meta.date,
-    participantCount: meta.participantCount,
-    participantLimit: meta.participantLimit,
-    registrationOpen: meta.status === 'OPEN',
-    drawReady: Boolean(meta.drawVersion),
-  }
-}
-
 function invitationCode() {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
   return Array.from({ length: 8 }, () => alphabet[randomInt(alphabet.length)]).join('')
 }
-
-export async function createExchange(identity: Identity, input: Record<string, unknown>) {
-  const fields = eventInput(input)
-  const eventId = randomUUID()
-  const organizer = participantItem(eventId, identity, { city: input.organizerCity as string | undefined })
-  const meta: EventMeta = {
-    PK: eventPk(eventId),
-    SK: 'META',
-    entity: 'EXCHANGE',
-    id: eventId,
-    code: '',
-    ...fields,
-    organizerId: identity.id,
-    organizerName: profileName(identity),
-    organizerEmail: identity.email,
-    participantCount: 1,
-    status: 'OPEN',
-    createdAt: new Date().toISOString(),
+function exchangeJson(meta: ExchangeRow, people: ParticipantRow[], viewerId: string) {
+  const own = people.find((person) => person.user_id === viewerId)
+  if (!own) fail(403, 'not_a_participant', 'Join this exchange to view its details.')
+  return {
+    id: meta.id,
+    code: meta.organizer_id === viewerId ? meta.code : '',
+    name: meta.name,
+    organizerId: meta.organizer_id,
+    organizerName: meta.organizer_name,
+    organizerEmail: meta.organizer_id === viewerId ? meta.organizer_email : '',
+    budgetMin: Number(meta.budget_min),
+    budgetMax: Number(meta.budget_max),
+    currency: meta.currency,
+    date: String(meta.exchange_date).slice(0, 10),
+    deadline: String(meta.deadline).slice(0, 10),
+    description: meta.description,
+    city: meta.city,
+    participantLimit: meta.participant_limit,
+    participantCount: meta.participant_count,
+    registrationOpen: meta.status === 'OPEN',
+    drawReady: meta.status === 'DRAWN',
+    drawVersion: meta.draw_version,
+    createdAt: meta.created_at,
+    participants: people.map((person) => {
+      const base = {
+        id: person.user_id,
+        name: person.name,
+        city: person.city,
+        country: person.country,
+        joinedAt: person.joined_at,
+        exclusions: [] as string[],
+        wishlist: [] as WishlistItem[],
+        wishlistCount: Number(person.wishlist_count ?? person.wishlist?.length ?? 0),
+        preferences: '',
+        note: '',
+      }
+      if (person.user_id !== viewerId) return base
+      return {
+        ...base,
+        email: person.email,
+        exclusions: person.exclusions ?? [],
+        wishlist: person.wishlist ?? [],
+        preferences: person.preferences,
+        note: person.note,
+        ...(person.revealed_at ? { revealedAt: person.revealed_at } : {}),
+      }
+    }),
   }
-  for (let attempt = 0; attempt < 8; attempt += 1) {
+}
+
+async function getMeta(id: string, client: PoolClient | typeof pool = pool): Promise<ExchangeRow> {
+  const result = await client.query(`${exchangeSelect} WHERE e.id = $1 GROUP BY e.id, owner.id`, [id])
+  if (!result.rows[0]) fail(404, 'exchange_not_found', 'This exchange was not found.')
+  return result.rows[0] as ExchangeRow
+}
+
+async function lockMeta(id: string, client: PoolClient) {
+  const locked = await client.query('SELECT id FROM exchanges WHERE id=$1 FOR UPDATE', [id])
+  if (!locked.rowCount) fail(404, 'exchange_not_found', 'This exchange was not found.')
+  return getMeta(id, client)
+}
+
+async function getPeople(id: string, client: PoolClient | typeof pool = pool): Promise<ParticipantRow[]> {
+  const result = await client.query(
+    `SELECT p.user_id, u.name, u.email, p.city, p.country, p.joined_at, p.exclusions,
+      p.wishlist, p.preferences, p.note, p.revealed_at,
+      jsonb_array_length(p.wishlist)::integer AS wishlist_count
+     FROM participants p JOIN users u ON u.id = p.user_id
+     WHERE p.exchange_id = $1 ORDER BY p.joined_at, p.user_id`,
+    [id],
+  )
+  return result.rows as ParticipantRow[]
+}
+
+export async function getExchange(id: string, viewerId: string, client: PoolClient | typeof pool = pool) {
+  const [meta, people] = await Promise.all([getMeta(id, client), getPeople(id, client)])
+  return exchangeJson(meta, people, viewerId)
+}
+
+export async function listExchanges(viewerId: string) {
+  const result = await pool.query('SELECT exchange_id FROM participants WHERE user_id = $1 ORDER BY joined_at DESC', [viewerId])
+  return Promise.all(result.rows.map((row) => getExchange(row.exchange_id, viewerId)))
+}
+
+export async function lookupInvitation(input: unknown) {
+  const code = typeof input === 'string' ? input.trim().toUpperCase() : ''
+  if (!/^[A-HJ-NP-Z2-9]{8}$/.test(code)) fail(404, 'invitation_not_found', 'We could not find that invitation code.')
+  const result = await pool.query(
+    `SELECT e.id, e.code, e.name, owner.name AS organizer_name, e.city, e.exchange_date,
+      e.participant_limit, e.status, e.draw_version, count(p.user_id)::integer AS participant_count
+     FROM exchanges e JOIN users owner ON owner.id = e.organizer_id
+     LEFT JOIN participants p ON p.exchange_id = e.id
+     WHERE e.code = $1 GROUP BY e.id, owner.id`,
+    [code],
+  )
+  const row = result.rows[0]
+  if (!row) fail(404, 'invitation_not_found', 'We could not find that invitation code.')
+  return {
+    id: row.id, code: row.code, name: row.name, organizerName: row.organizer_name, city: row.city,
+    date: String(row.exchange_date).slice(0, 10), participantCount: row.participant_count,
+    participantLimit: row.participant_limit, registrationOpen: row.status === 'OPEN', drawReady: row.status === 'DRAWN',
+  }
+}
+
+export async function createExchange(userId: string, input: Input) {
+  const values = eventInput(input)
+  const id = randomUUID()
+  for (let tries = 0; tries < 8; tries += 1) {
     const code = invitationCode()
-    meta.code = code
     try {
-      await database.send(new TransactWriteCommand({
-        TransactItems: [
-          { Put: { TableName: tableName, Item: meta, ConditionExpression: 'attribute_not_exists(PK)' } },
-          { Put: { TableName: tableName, Item: organizer, ConditionExpression: 'attribute_not_exists(PK)' } },
-          {
-            Put: {
-              TableName: tableName,
-              Item: { PK: codePk(code), SK: 'LOOKUP', entity: 'INVITATION', eventId, createdAt: meta.createdAt },
-              ConditionExpression: 'attribute_not_exists(PK)',
-            },
-          },
-        ],
-      }))
-      return publicExchange(meta, [organizer], identity.id)
+      await inTransaction(async (client) => {
+        await client.query(
+          `INSERT INTO exchanges (id, code, name, organizer_id, budget_min, budget_max, currency,
+            exchange_date, deadline, description, city, participant_limit)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+          [id, code, values.name, userId, values.budgetMin, values.budgetMax, values.currency, values.exchangeDate,
+            values.deadline, values.description, values.city, values.participantLimit],
+        )
+        await client.query('INSERT INTO participants (exchange_id, user_id, city) VALUES ($1, $2, $3)', [id, userId, values.organizerCity])
+      })
+      return getExchange(id, userId)
     } catch (error) {
-      if (attempt === 7) throw error
+      if (typeof error === 'object' && error !== null && 'code' in error && error.code === '23505' && tries < 7) continue
+      throw error
     }
   }
   fail(500, 'create_failed', 'The exchange could not be created.')
 }
 
-export async function joinExchange(identity: Identity, codeInput: unknown, input: Record<string, unknown>) {
+export async function joinExchange(userId: string, codeInput: unknown, input: Input) {
   const code = typeof codeInput === 'string' ? codeInput.trim().toUpperCase() : ''
-  const invite = await getItem(codePk(code), 'LOOKUP')
-  if (!invite || typeof invite.eventId !== 'string') fail(404, 'invitation_not_found', 'We could not find that invitation code.')
-  const meta = await getMeta(invite.eventId)
-  const existing = await getItem(eventPk(meta.id), memberSk(identity.id)) as ParticipantItem | undefined
-  if (existing) return getExchange(meta.id, identity.id)
-  if (meta.status !== 'OPEN' || meta.drawVersion) fail(409, 'registration_closed', 'Registration for this exchange is closed.')
-  if (meta.participantCount >= meta.participantLimit) fail(409, 'exchange_full', 'This exchange has reached its participant limit.')
-  const participant = participantItem(meta.id, identity, {
-    city: typeof input.city === 'string' ? input.city : '',
-    country: typeof input.country === 'string' ? input.country : '',
+  const idResult = await pool.query('SELECT id FROM exchanges WHERE code = $1', [code])
+  const id = idResult.rows[0]?.id
+  if (!id) fail(404, 'invitation_not_found', 'We could not find that invitation code.')
+  await inTransaction(async (client) => {
+    const meta = await lockMeta(id, client)
+    const existing = await client.query('SELECT 1 FROM participants WHERE exchange_id = $1 AND user_id = $2', [id, userId])
+    if (existing.rowCount) return
+    if (meta.status !== 'OPEN') fail(409, 'registration_closed', 'Registration for this exchange is closed.')
+    if (meta.participant_count >= meta.participant_limit) fail(409, 'exchange_full', 'This exchange has reached its participant limit.')
+    const city = string(input.city ?? '', 'City', 0, 100, true)
+    const country = string(input.country ?? '', 'Country', 0, 100, true)
+    await client.query('INSERT INTO participants (exchange_id, user_id, city, country) VALUES ($1, $2, $3, $4)', [id, userId, city, country])
   })
-  try {
-    await database.send(new TransactWriteCommand({
-      TransactItems: [
-        {
-          Update: {
-            TableName: tableName,
-            Key: { PK: eventPk(meta.id), SK: 'META' },
-            UpdateExpression: 'SET participantCount = participantCount + :one',
-            ConditionExpression: '#status = :open AND participantCount < participantLimit AND attribute_not_exists(drawVersion)',
-            ExpressionAttributeNames: { '#status': 'status' },
-            ExpressionAttributeValues: { ':one': 1, ':open': 'OPEN' },
-          },
-        },
-        {
-          Put: {
-            TableName: tableName,
-            Item: participant,
-            ConditionExpression: 'attribute_not_exists(PK)',
-          },
-        },
-      ],
-    }))
-  } catch {
-    const alreadyJoined = await getItem(eventPk(meta.id), memberSk(identity.id))
-    if (!alreadyJoined) fail(409, 'registration_closed', 'Registration closed or the exchange reached its participant limit.')
-  }
-  return getExchange(meta.id, identity.id)
-}
-
-export async function updateExchange(id: string, actorId: string, input: Record<string, unknown>) {
-  const meta = await getMeta(id)
-  if (meta.organizerId !== actorId) fail(403, 'organizer_required', 'Only the organizer can change exchange details.')
-  if (meta.drawVersion) fail(409, 'draw_locked', 'Exchange settings cannot be changed after the draw.')
-
-  const next: Record<string, unknown> = {}
-  const allowed = ['name', 'budgetMin', 'budgetMax', 'currency', 'date', 'deadline', 'description', 'city', 'participantLimit', 'registrationOpen']
-  for (const field of allowed) if (Object.hasOwn(input, field)) next[field] = input[field]
-  if (Object.keys(next).length === 0) return getExchange(id, actorId)
-
-  const candidate = eventInput({ ...meta, ...next })
-  if (candidate.participantLimit < meta.participantCount) {
-    fail(409, 'participant_limit_too_low', 'Participant limit cannot be lower than the current participant count.')
-  }
-  const registrationOpen = Object.hasOwn(next, 'registrationOpen') ? next.registrationOpen : meta.status === 'OPEN'
-  if (typeof registrationOpen !== 'boolean') fail(400, 'invalid_input', 'Registration status must be boolean.')
-  const status: EventStatus = registrationOpen ? 'OPEN' : 'CLOSED'
-  const values: Record<string, unknown> = { ':organizer': actorId, ':openStatus': 'OPEN', ':closedStatus': 'CLOSED', ':nextStatus': status }
-  const names: Record<string, string> = { '#organizer': 'organizerId', '#status': 'status' }
-  const sets = ['#status = :nextStatus']
-  for (const field of ['name', 'budgetMin', 'budgetMax', 'currency', 'date', 'deadline', 'description', 'city', 'participantLimit']) {
-    if (!Object.hasOwn(next, field)) continue
-    names[`#${field}`] = field
-    values[`:${field}`] = (candidate as Record<string, unknown>)[field]
-    sets.push(`#${field} = :${field}`)
-  }
-  try {
-    await database.send(new UpdateCommand({
-      TableName: tableName,
-      Key: { PK: eventPk(id), SK: 'META' },
-      UpdateExpression: `SET ${sets.join(', ')}`,
-      ConditionExpression: '#organizer = :organizer AND (#status = :openStatus OR #status = :closedStatus) AND attribute_not_exists(drawVersion)',
-      ExpressionAttributeNames: names,
-      ExpressionAttributeValues: values,
-    }))
-  } catch {
-    fail(409, 'exchange_changed', 'This exchange changed while you were editing it. Refresh and try again.')
-  }
-  return getExchange(id, actorId)
-}
-
-export async function updateMyDetails(id: string, userId: string, input: Record<string, unknown>) {
-  const meta = await getMeta(id)
-  const items = await getEventItems(id)
-  const roster = eventParticipants(items)
-  const person = roster.find((entry) => entry.id === userId)
-  if (!person) fail(403, 'not_a_participant', 'Join this exchange to update your details.')
-  const updates: Record<string, unknown> = {}
-  for (const field of ['city', 'country', 'preferences', 'note']) {
-    if (Object.hasOwn(input, field)) updates[field] = stringValue(input[field], field, 0, field === 'preferences' || field === 'note' ? 1000 : 100, true)
-  }
-  if (Object.hasOwn(input, 'exclusions')) {
-    if (meta.drawVersion) fail(409, 'draw_locked', 'Exclusions cannot be changed after the draw.')
-    const exclusions = input.exclusions
-    if (!Array.isArray(exclusions) || exclusions.length > roster.length || exclusions.some((value) => typeof value !== 'string')) {
-      fail(400, 'invalid_input', 'Exclusions must be participant IDs from this exchange.')
-    }
-    const unique = [...new Set(exclusions as string[])]
-    if (unique.includes(userId) || unique.some((target) => !roster.some((entry) => entry.id === target))) {
-      fail(400, 'invalid_input', 'Exclusions must refer to other participants in this exchange.')
-    }
-    updates.exclusions = unique
-  }
-  if (Object.keys(updates).length === 0) return publicExchange(meta, roster, userId)
-  const names: Record<string, string> = {}
-  const values: Record<string, unknown> = { ':user': userId }
-  const sets: string[] = []
-  for (const [field, value] of Object.entries(updates)) {
-    names[`#${field}`] = field
-    values[`:${field}`] = value
-    sets.push(`#${field} = :${field}`)
-  }
-  const transactItems: Array<Record<string, unknown>> = [
-    {
-      Update: {
-        TableName: tableName,
-        Key: { PK: eventPk(id), SK: memberSk(userId) },
-        UpdateExpression: `SET ${sets.join(', ')}`,
-        ConditionExpression: 'attribute_exists(PK)',
-        ExpressionAttributeNames: names,
-        ExpressionAttributeValues: values,
-      },
-    },
-  ]
-  if (Object.hasOwn(updates, 'exclusions')) {
-    transactItems.push({
-      ConditionCheck: {
-        TableName: tableName,
-        Key: { PK: eventPk(id), SK: 'META' },
-        ConditionExpression: 'attribute_not_exists(drawVersion) AND #status <> :drawn',
-        ExpressionAttributeNames: { '#status': 'status' },
-        ExpressionAttributeValues: { ':drawn': 'DRAWN' },
-      },
-    })
-  }
-  try {
-    await database.send(new TransactWriteCommand({ TransactItems: transactItems as never }))
-  } catch {
-    fail(409, 'participant_changed', 'Your exchange details changed. Refresh the page and try again.')
-  }
   return getExchange(id, userId)
 }
 
-export async function updateWishlist(id: string, userId: string, input: Record<string, unknown>) {
+export async function updateExchange(id: string, actorId: string, input: Input) {
+  return inTransaction(async (client) => {
+    const meta = await lockMeta(id, client)
+    if (meta.organizer_id !== actorId) fail(403, 'organizer_required', 'Only the organizer can change exchange details.')
+    if (meta.status === 'DRAWN') fail(409, 'draw_locked', 'Exchange settings cannot be changed after the draw.')
+    const allowed = ['name','budgetMin','budgetMax','currency','date','deadline','description','city','participantLimit','registrationOpen']
+    if (!allowed.some((key) => Object.hasOwn(input, key))) return getExchange(id, actorId, client)
+    const candidate = eventInput({
+      name: input.name ?? meta.name,
+      budgetMin: input.budgetMin ?? Number(meta.budget_min),
+      budgetMax: input.budgetMax ?? Number(meta.budget_max),
+      currency: input.currency ?? meta.currency,
+      date: input.date ?? String(meta.exchange_date).slice(0, 10),
+      deadline: input.deadline ?? String(meta.deadline).slice(0, 10),
+      description: input.description ?? meta.description,
+      city: input.city ?? meta.city,
+      participantLimit: input.participantLimit ?? meta.participant_limit,
+      organizerCity: '',
+    })
+    if (candidate.participantLimit < meta.participant_count) fail(409, 'participant_limit_too_low', 'Participant limit cannot be lower than the current participant count.')
+    const status = input.registrationOpen === undefined ? meta.status
+      : input.registrationOpen === true ? 'OPEN'
+        : input.registrationOpen === false ? 'CLOSED'
+          : fail(400, 'invalid_input', 'Registration status must be boolean.')
+    await client.query(
+      `UPDATE exchanges SET name=$2,budget_min=$3,budget_max=$4,currency=$5,exchange_date=$6,
+       deadline=$7,description=$8,city=$9,participant_limit=$10,status=$11 WHERE id=$1`,
+      [id,candidate.name,candidate.budgetMin,candidate.budgetMax,candidate.currency,candidate.exchangeDate,
+        candidate.deadline,candidate.description,candidate.city,candidate.participantLimit,status],
+    )
+    return getExchange(id, actorId, client)
+  })
+}
+
+export async function updateMyDetails(id: string, userId: string, input: Input) {
+  return inTransaction(async (client) => {
+    const meta = await lockMeta(id, client)
+    const participant = (await client.query('SELECT * FROM participants WHERE exchange_id=$1 AND user_id=$2 FOR UPDATE', [id, userId])).rows[0]
+    if (!participant) fail(403, 'not_a_participant', 'Join this exchange to update your details.')
+    const sets: string[] = []
+    const values: unknown[] = [id, userId]
+    const put = (column: string, value: unknown) => { values.push(value); sets.push(`${column}=$${values.length}`) }
+    for (const field of ['city','country','preferences','note'] as const) {
+      if (Object.hasOwn(input, field)) put(field, string(input[field], field, 0, field === 'city' || field === 'country' ? 100 : 1000, true))
+    }
+    if (Object.hasOwn(input, 'exclusions')) {
+      if (meta.status === 'DRAWN') fail(409, 'draw_locked', 'Exclusions cannot be changed after the draw.')
+      const raw = input.exclusions
+      const people = await getPeople(id, client)
+      if (!Array.isArray(raw) || raw.length > people.length || raw.some((entry) => typeof entry !== 'string')) fail(400, 'invalid_input', 'Exclusions must be participant IDs from this exchange.')
+      const exclusions = [...new Set(raw as string[])]
+      if (exclusions.includes(userId) || exclusions.some((target) => !people.some((person) => person.user_id === target))) fail(400, 'invalid_input', 'Exclusions must refer to other participants in this exchange.')
+      put('exclusions', exclusions)
+    }
+    if (sets.length) await client.query(`UPDATE participants SET ${sets.join(', ')} WHERE exchange_id=$1 AND user_id=$2`, values)
+    return getExchange(id, userId, client)
+  })
+}
+
+export async function updateWishlist(id: string, userId: string, input: Input) {
   const items = input.items
   if (!Array.isArray(items) || items.length > 30) fail(400, 'invalid_input', 'A wishlist can contain up to 30 gift ideas.')
-  const normalized = items.map((raw) => {
-    if (!isObject(raw)) fail(400, 'invalid_input', 'Each wishlist item must be an object.')
-    const name = stringValue(raw.name, 'Gift idea', 1, 100)
-    const idValue = stringValue(raw.id, 'Gift idea ID', 1, 80)
-    const url = stringValue(raw.url ?? '', 'Gift URL', 0, 2048, true)
+  const normalized: WishlistItem[] = items.map((raw) => {
+    const item = object(raw)
+    const idValue = string(item.id, 'Gift idea ID', 1, 80)
+    const name = string(item.name, 'Gift idea', 1, 100)
+    const url = string(item.url ?? '', 'Gift URL', 0, 2048, true)
     if (url) {
-      try {
-        const parsed = new URL(url)
-        if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error()
-      } catch {
-        fail(400, 'invalid_input', 'Gift URLs must use http or https.')
-      }
+      try { const parsed = new URL(url); if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error() }
+      catch { fail(400, 'invalid_input', 'Gift URLs must use http or https.') }
     }
-    return {
-      id: idValue,
-      name,
-      url,
-      price: stringValue(raw.price ?? '', 'Estimated price', 0, 40, true),
-      description: stringValue(raw.description ?? '', 'Gift description', 0, 400, true),
-    }
+    return { id: idValue, name, url, price: string(item.price ?? '', 'Estimated price', 0, 40, true), description: string(item.description ?? '', 'Gift description', 0, 400, true) }
   })
-  if (new Set(normalized.map((item) => item.id)).size !== normalized.length) {
-    fail(400, 'invalid_input', 'Wishlist item IDs must be unique.')
-  }
-  const existing = await getItem(eventPk(id), memberSk(userId))
-  if (!existing) fail(403, 'not_a_participant', 'Join this exchange to update your wishlist.')
-  await database.send(new UpdateCommand({
-    TableName: tableName,
-    Key: { PK: eventPk(id), SK: memberSk(userId) },
-    UpdateExpression: 'SET wishlist = :wishlist',
-    ConditionExpression: 'attribute_exists(PK)',
-    ExpressionAttributeValues: { ':wishlist': normalized },
-  }))
+  if (new Set(normalized.map((item) => item.id)).size !== normalized.length) fail(400, 'invalid_input', 'Wishlist item IDs must be unique.')
+  const result = await pool.query('UPDATE participants SET wishlist=$3::jsonb WHERE exchange_id=$1 AND user_id=$2 RETURNING exchange_id', [id, userId, JSON.stringify(normalized)])
+  if (!result.rowCount) fail(403, 'not_a_participant', 'Join this exchange to update your wishlist.')
   return getExchange(id, userId)
 }
 
 export async function deleteExchange(id: string, actorId: string) {
-  const meta = await getMeta(id)
-  if (meta.organizerId !== actorId) fail(403, 'organizer_required', 'Only the organizer can delete this exchange.')
-  const items = await getEventItems(id)
-  const deletes: Array<{ Delete: Record<string, unknown> }> = items.map((item) => ({ Delete: { TableName: tableName, Key: { PK: item.PK, SK: item.SK } } }))
-  if (meta.code) deletes.push({ Delete: { TableName: tableName, Key: { PK: codePk(meta.code), SK: 'LOOKUP' } } })
-  if (deletes.length > 100) fail(409, 'exchange_too_large', 'This exchange is too large to delete in one safe operation.')
-  const metaDelete = deletes.find((entry) => (entry.Delete.Key as { SK?: string }).SK === 'META')
-  if (metaDelete) {
-    let condition = 'organizerId = :organizer AND participantCount = :count AND #status = :status'
-    metaDelete.Delete.ExpressionAttributeNames = { '#status': 'status' }
-    const conditionValues: Record<string, unknown> = {
-      ':organizer': actorId,
-      ':count': meta.participantCount,
-      ':status': meta.status,
-    }
-    if (meta.drawVersion) {
-      condition += ' AND drawVersion = :version'
-      conditionValues[':version'] = meta.drawVersion
-    } else {
-      condition += ' AND attribute_not_exists(drawVersion)'
-    }
-    metaDelete.Delete.ConditionExpression = condition
-    metaDelete.Delete.ExpressionAttributeValues = conditionValues
-  }
-  try {
-    await database.send(new TransactWriteCommand({ TransactItems: deletes as never }))
-  } catch {
-    fail(409, 'exchange_changed', 'The exchange changed while it was being deleted. Refresh and try again.')
+  const result = await pool.query('DELETE FROM exchanges WHERE id=$1 AND organizer_id=$2 RETURNING id', [id, actorId])
+  if (!result.rowCount) {
+    const exists = await pool.query('SELECT 1 FROM exchanges WHERE id=$1', [id])
+    if (!exists.rowCount) fail(404, 'exchange_not_found', 'This exchange was not found.')
+    fail(403, 'organizer_required', 'Only the organizer can delete this exchange.')
   }
   return { deleted: true }
 }
 
 export async function runDraw(id: string, actorId: string) {
-  const meta = await getMeta(id)
-  if (meta.organizerId !== actorId) fail(403, 'organizer_required', 'Only the organizer can run the draw.')
-  if (meta.drawVersion) fail(409, 'draw_already_complete', 'The Secret Santa draw has already been completed.')
-  if (meta.status !== 'CLOSED') fail(409, 'registration_open', 'Close registration before running the draw.')
-  const items = await getEventItems(id)
-  const participants = eventParticipants(items)
-  if (participants.length < 2) fail(409, 'too_few_participants', 'At least two participants are required.')
-  const assignments = generateAssignments(participants.map((person) => ({ id: person.id, exclusions: person.exclusions })))
-  if (!assignments) fail(409, 'no_valid_draw', 'No valid draw fits these exclusions. Ask participants to adjust their exclusions and try again.')
-  const drawVersion = 1
-  const writes: Array<Record<string, unknown>> = Object.entries(assignments).map(([giverId, recipientId]) => ({
-    Put: {
-      TableName: tableName,
-      Item: {
-        PK: eventPk(id),
-        SK: assignmentSk(giverId),
-        entity: 'ASSIGNMENT',
-        giverId,
-        recipientId,
-        drawVersion,
-      },
-      ConditionExpression: 'attribute_not_exists(PK)',
-    },
-  }))
-  writes.unshift({
-    Update: {
-      TableName: tableName,
-      Key: { PK: eventPk(id), SK: 'META' },
-      UpdateExpression: 'SET #status = :drawn, drawVersion = :version',
-      ConditionExpression: '#status = :closed AND attribute_not_exists(drawVersion) AND participantCount = :count',
-      ExpressionAttributeNames: { '#status': 'status' },
-      ExpressionAttributeValues: { ':drawn': 'DRAWN', ':closed': 'CLOSED', ':version': drawVersion, ':count': participants.length },
-    },
+  return inTransaction(async (client) => {
+    const meta = await lockMeta(id, client)
+    if (meta.organizer_id !== actorId) fail(403, 'organizer_required', 'Only the organizer can run the draw.')
+    if (meta.status === 'DRAWN') fail(409, 'draw_already_complete', 'The Secret Santa draw has already been completed.')
+    if (meta.status !== 'CLOSED') fail(409, 'registration_open', 'Close registration before running the draw.')
+    const people = await getPeople(id, client)
+    if (people.length < 2) fail(409, 'too_few_participants', 'At least two participants are required.')
+    const assignments = generateAssignments(people.map((person) => ({ id: person.user_id, exclusions: person.exclusions ?? [] })))
+    if (!assignments) fail(409, 'no_valid_draw', 'No valid draw fits these exclusions. Ask participants to adjust their exclusions and try again.')
+    for (const [giverId, recipientId] of Object.entries(assignments)) {
+      await client.query('INSERT INTO assignments (exchange_id,giver_id,recipient_id,draw_version) VALUES ($1,$2,$3,1)', [id,giverId,recipientId])
+    }
+    await client.query("UPDATE exchanges SET status='DRAWN', draw_version=1 WHERE id=$1", [id])
+    return { drawReady: true, drawVersion: 1 }
   })
-  try {
-    await database.send(new TransactWriteCommand({ TransactItems: writes as never }))
-  } catch {
-    fail(409, 'draw_race', 'The exchange changed while the draw was starting. Refresh and try again.')
-  }
-  return { drawReady: true, drawVersion }
 }
 
-export async function getAssignmentStatus(id: string, userId: string) {
-  const meta = await getMeta(id)
-  const participant = await getItem(eventPk(id), memberSk(userId)) as ParticipantItem | undefined
-  if (!participant) fail(403, 'not_a_participant', 'Join this exchange to view your assignment.')
-  if (!meta.drawVersion) return { drawReady: false, revealed: false }
-  const assignment = await getItem(eventPk(id), assignmentSk(userId)) as AssignmentItem | undefined
-  if (!assignment) fail(409, 'assignment_missing', 'Your assignment is not available. Contact the organizer.')
-  return { drawReady: true, revealed: Boolean(assignment.revealedAt), drawVersion: assignment.drawVersion }
+export async function assignmentStatus(id: string, userId: string) {
+  const participant = await pool.query('SELECT 1 FROM participants WHERE exchange_id=$1 AND user_id=$2', [id,userId])
+  if (!participant.rowCount) fail(403, 'not_a_participant', 'Join this exchange to view your assignment.')
+  const result = await pool.query('SELECT draw_version, revealed_at FROM assignments WHERE exchange_id=$1 AND giver_id=$2', [id,userId])
+  const assignment = result.rows[0]
+  if (!assignment) return { drawReady: false, revealed: false }
+  if (!assignment.revealed_at) return { drawReady: true, revealed: false, drawVersion: assignment.draw_version }
+  return revealAssignment(id, userId)
 }
 
 export async function revealAssignment(id: string, userId: string) {
-  const meta = await getMeta(id)
-  const [assignment, items] = await Promise.all([
-    getItem(eventPk(id), assignmentSk(userId)) as Promise<AssignmentItem | undefined>,
-    getEventItems(id),
-  ])
-  if (!meta.drawVersion || !assignment) fail(409, 'assignment_unavailable', 'Your assignment is not ready yet.')
-  const participants = eventParticipants(items)
-  const recipient = participants.find((person) => person.id === assignment.recipientId)
-  if (!recipient) fail(409, 'recipient_unavailable', 'Your recipient is no longer in this exchange.')
-  if (!assignment.revealedAt) {
-    const revealedAt = new Date().toISOString()
-    try {
-      await database.send(new TransactWriteCommand({
-        TransactItems: [
-          {
-            Update: {
-              TableName: tableName,
-              Key: { PK: eventPk(id), SK: assignmentSk(userId) },
-              UpdateExpression: 'SET revealedAt = :revealedAt',
-              ConditionExpression: 'drawVersion = :version AND recipientId = :recipient AND attribute_not_exists(revealedAt)',
-              ExpressionAttributeValues: { ':revealedAt': revealedAt, ':version': meta.drawVersion, ':recipient': assignment.recipientId },
-            },
-          },
-          {
-            Update: {
-              TableName: tableName,
-              Key: { PK: eventPk(id), SK: memberSk(userId) },
-              UpdateExpression: 'SET revealedAt = :revealedAt',
-              ConditionExpression: 'attribute_exists(PK)',
-              ExpressionAttributeValues: { ':revealedAt': revealedAt },
-            },
-          },
-        ],
-      }))
-    } catch {
-      const fresh = await getItem(eventPk(id), assignmentSk(userId)) as AssignmentItem | undefined
-      if (!fresh?.revealedAt) fail(409, 'assignment_changed', 'The draw changed while revealing. Refresh and try again.')
+  return inTransaction(async (client) => {
+    const meta = await lockMeta(id, client)
+    const result = await client.query(
+      `SELECT a.recipient_id,a.draw_version,a.revealed_at,u.name,u.email,p.city,p.country,p.wishlist,p.preferences,p.note
+       FROM assignments a JOIN users u ON u.id=a.recipient_id
+       JOIN participants p ON p.exchange_id=a.exchange_id AND p.user_id=a.recipient_id
+       WHERE a.exchange_id=$1 AND a.giver_id=$2 FOR UPDATE OF a`,
+      [id,userId],
+    )
+    const assignment = result.rows[0]
+    if (meta.status !== 'DRAWN' || !assignment) fail(409, 'assignment_unavailable', 'Your assignment is not ready yet.')
+    if (!assignment.revealed_at) {
+      await client.query('UPDATE assignments SET revealed_at=now() WHERE exchange_id=$1 AND giver_id=$2', [id,userId])
+      await client.query('UPDATE participants SET revealed_at=now() WHERE exchange_id=$1 AND user_id=$2', [id,userId])
     }
-  }
-  return {
-    drawReady: true,
-    revealed: true,
-    drawVersion: assignment.drawVersion,
-    recipient: {
-      id: recipient.id,
-      name: recipient.name,
-      email: recipient.email,
-      city: recipient.city,
-      country: recipient.country,
-      wishlist: recipient.wishlist,
-      preferences: recipient.preferences,
-      note: recipient.note,
-    },
-  }
+    return {
+      drawReady: true, revealed: true, drawVersion: assignment.draw_version,
+      recipient: {
+        id: assignment.recipient_id, name: assignment.name, email: assignment.email, city: assignment.city,
+        country: assignment.country, wishlist: assignment.wishlist ?? [], preferences: assignment.preferences, note: assignment.note,
+      },
+    }
+  })
 }
 
 async function removeParticipant(id: string, actorId: string, targetId: string, allowSelf = false) {
-  const meta = await getMeta(id)
-  const organizerAction = meta.organizerId === actorId
-  const selfAction = allowSelf && actorId === targetId
-  if (!organizerAction && !selfAction) fail(403, 'organizer_required', 'Only the organizer can remove another participant.')
-  if (targetId === meta.organizerId) fail(409, 'cannot_remove_organizer', 'The organizer cannot leave or be removed from this exchange.')
-  const items = await getEventItems(id)
-  const participants = eventParticipants(items)
-  const target = participants.find((person) => person.id === targetId)
-  if (!target) fail(404, 'participant_not_found', 'That participant is not in this exchange.')
-  if (selfAction && meta.drawVersion) fail(409, 'draw_locked', 'Ask the organizer to handle a late dropout after the draw.')
-  const assignments = eventAssignments(items)
-  const remaining = participants.filter((person) => person.id !== targetId)
-  const nextVersion = meta.drawVersion ? meta.drawVersion + 1 : 0
-  let nextAssignments: Record<string, string> | null = null
-  let fixedAssignments: Record<string, string> = {}
-
-  if (meta.drawVersion) {
-    const assignmentMap = new Map(assignments.map((item) => [item.giverId, item]))
-    if (participants.some((person) => !assignmentMap.has(person.id))) {
-      fail(409, 'assignment_missing', 'The draw data is incomplete. No participants were removed.')
-    }
+  return inTransaction(async (client) => {
+    const meta = await lockMeta(id, client)
+    const organizerAction = meta.organizer_id === actorId
+    if (!organizerAction && !(allowSelf && actorId === targetId)) fail(403, 'organizer_required', 'Only the organizer can remove another participant.')
+    if (targetId === meta.organizer_id) fail(409, 'cannot_remove_organizer', 'The organizer cannot leave or be removed from this exchange.')
+    const people = await getPeople(id, client)
+    if (!people.some((person) => person.user_id === targetId)) fail(404, 'participant_not_found', 'That participant is not in this exchange.')
+    if (allowSelf && meta.status === 'DRAWN') fail(409, 'draw_locked', 'Ask the organizer to handle a late dropout after the draw.')
+    let nextAssignments: Record<string, string> | null = null
     const fixed: Record<string, string> = {}
-    for (const assignment of assignments) {
-      if (assignment.giverId !== targetId && assignment.revealedAt) {
-        if (assignment.recipientId === targetId) {
-          fail(409, 'dropout_already_revealed', 'This participant has already been revealed as someone’s recipient. Removing them now would expose a changed assignment, so no changes were made.')
+    const assignments = meta.status === 'DRAWN'
+      ? (await client.query('SELECT * FROM assignments WHERE exchange_id=$1 FOR UPDATE', [id])).rows
+      : []
+    if (meta.status === 'DRAWN') {
+      if (assignments.length !== people.length) fail(409, 'assignment_missing', 'The draw data is incomplete. No participants were removed.')
+      for (const assignment of assignments) {
+        if (assignment.giver_id !== targetId && assignment.revealed_at) {
+          if (assignment.recipient_id === targetId) fail(409, 'dropout_already_revealed', 'This participant has already been revealed as someone’s recipient. No changes were made.')
+          fixed[assignment.giver_id] = assignment.recipient_id
         }
-        fixed[assignment.giverId] = assignment.recipientId
       }
+      const remaining: MatchParticipant[] = people.filter((person) => person.user_id !== targetId).map((person) => ({
+        id: person.user_id, exclusions: (person.exclusions ?? []).filter((entry: string) => entry !== targetId),
+      }))
+      nextAssignments = generateAssignments(remaining, fixed)
+      if (!nextAssignments) fail(409, 'no_safe_rematch', 'No valid rematch preserves everyone who has already revealed. No changes were made.')
     }
-    fixedAssignments = fixed
-    const matchingParticipants: MatchParticipant[] = remaining.map((person) => ({
-      id: person.id,
-      exclusions: person.exclusions.filter((excludedId) => excludedId !== targetId),
-    }))
-    nextAssignments = generateAssignments(matchingParticipants, fixed)
-    if (!nextAssignments) {
-      fail(409, 'no_safe_rematch', 'No valid rematch preserves everyone who has already revealed. No changes were made.')
+    await client.query('DELETE FROM participants WHERE exchange_id=$1 AND user_id=$2', [id,targetId])
+    if (meta.status === 'DRAWN') {
+      await client.query('DELETE FROM assignments WHERE exchange_id=$1', [id])
+      const nextVersion = (meta.draw_version ?? 1) + 1
+      for (const [giverId, recipientId] of Object.entries(nextAssignments ?? {})) {
+        const wasRevealed = Object.hasOwn(fixed, giverId)
+        const revealedAt = wasRevealed ? assignments.find((assignment: { giver_id: string }) => assignment.giver_id === giverId)?.revealed_at : null
+        await client.query('INSERT INTO assignments (exchange_id,giver_id,recipient_id,draw_version,revealed_at) VALUES ($1,$2,$3,$4,$5)', [id,giverId,recipientId,nextVersion,revealedAt])
+      }
+      await client.query('UPDATE exchanges SET draw_version=$2 WHERE id=$1', [id,nextVersion])
     }
-  }
-
-  const transactItems: Array<Record<string, unknown>> = [
-    {
-      Update: {
-        TableName: tableName,
-        Key: { PK: eventPk(id), SK: 'META' },
-        UpdateExpression: meta.drawVersion
-          ? 'SET participantCount = participantCount - :one, drawVersion = :nextVersion'
-          : 'SET participantCount = participantCount - :one',
-        ConditionExpression: meta.drawVersion
-          ? 'organizerId = :actor AND #status = :drawn AND drawVersion = :version AND participantCount = :count'
-          : 'organizerId = :actor AND #status <> :drawn AND attribute_not_exists(drawVersion) AND participantCount = :count',
-        ExpressionAttributeNames: { '#status': 'status' },
-        ExpressionAttributeValues: {
-          ':one': 1,
-          ':actor': meta.organizerId,
-          ':drawn': 'DRAWN',
-          ':count': meta.participantCount,
-          ...(meta.drawVersion ? { ':version': meta.drawVersion, ':nextVersion': nextVersion } : {}),
-        },
-      },
-    },
-    {
-      Delete: {
-        TableName: tableName,
-        Key: { PK: eventPk(id), SK: memberSk(targetId) },
-        ConditionExpression: 'attribute_exists(PK)',
-      },
-    },
-  ]
-
-  if (meta.drawVersion) {
-    transactItems.push({
-      Delete: {
-        TableName: tableName,
-        Key: { PK: eventPk(id), SK: assignmentSk(targetId) },
-        ConditionExpression: 'drawVersion = :version',
-        ExpressionAttributeValues: { ':version': meta.drawVersion },
-      },
-    })
-    for (const [giverId, recipientId] of Object.entries(nextAssignments ?? {})) {
-      if (giverId === targetId) continue
-      const old = assignments.find((assignment) => assignment.giverId === giverId)
-      if (!old) continue
-      const isFixed = Object.hasOwn(fixedAssignments, giverId)
-      transactItems.push({
-        Update: {
-          TableName: tableName,
-          Key: { PK: eventPk(id), SK: assignmentSk(giverId) },
-          UpdateExpression: isFixed
-            ? 'SET drawVersion = :nextVersion'
-            : 'SET recipientId = :recipient, drawVersion = :nextVersion',
-          ConditionExpression: isFixed
-            ? 'recipientId = :oldRecipient AND revealedAt = :revealedAt AND drawVersion = :version'
-            : 'drawVersion = :version AND attribute_not_exists(revealedAt)',
-          ExpressionAttributeValues: {
-            ':nextVersion': nextVersion,
-            ':version': meta.drawVersion,
-            ...(isFixed
-              ? { ':oldRecipient': recipientId, ':revealedAt': old.revealedAt }
-              : { ':recipient': recipientId }),
-          },
-        },
-      })
-    }
-  }
-
-  for (const person of remaining) {
-    if (!person.exclusions.includes(targetId)) continue
-    const exclusions = person.exclusions.filter((excludedId) => excludedId !== targetId)
-    transactItems.push({
-      Update: {
-        TableName: tableName,
-        Key: { PK: eventPk(id), SK: memberSk(person.id) },
-        UpdateExpression: 'SET exclusions = :nextExclusions',
-        ConditionExpression: 'joinedAt = :joinedAt AND exclusions = :oldExclusions',
-        ExpressionAttributeValues: {
-          ':nextExclusions': exclusions,
-          ':oldExclusions': person.exclusions,
-          ':joinedAt': person.joinedAt,
-        },
-      },
-    })
-  }
-
-  if (transactItems.length > 100) fail(409, 'exchange_too_large', 'No changes were made because the exchange is too large for a safe update.')
-  try {
-    await database.send(new TransactWriteCommand({ TransactItems: transactItems as never }))
-  } catch {
-    fail(409, 'exchange_changed', 'No changes were made because the exchange changed at the same time. Refresh and try again.')
-  }
-  return { removed: true, rematched: Boolean(meta.drawVersion), drawVersion: meta.drawVersion ? nextVersion : null }
+    await client.query('UPDATE participants SET exclusions=array_remove(exclusions,$2::uuid) WHERE exchange_id=$1', [id,targetId])
+    return { removed: true, rematched: meta.status === 'DRAWN', drawVersion: meta.status === 'DRAWN' ? (meta.draw_version ?? 1) + 1 : null }
+  })
 }
 
 export async function leaveExchange(id: string, userId: string) {
-  await removeParticipant(id, userId, userId, true)
+  await removeParticipant(id,userId,userId,true)
   return { left: true }
 }
 
 export async function removeExchangeParticipant(id: string, actorId: string, targetId: string) {
-  return removeParticipant(id, actorId, targetId)
+  return removeParticipant(id,actorId,targetId)
 }
 
 export async function updateProfileName(userId: string, nameInput: unknown) {
-  const name = stringValue(nameInput, 'Display name', 2, 60)
-  const result = await database.send(new QueryCommand({
-    TableName: tableName,
-    IndexName: 'ByMember',
-    KeyConditionExpression: 'GSI1PK = :user',
-    ExpressionAttributeValues: { ':user': `USER#${userId}` },
-  }))
-  const memberships = result.Items as ParticipantItem[] ?? []
-  for (const membership of memberships) {
-    const id = membership.PK.replace(/^EXCHANGE#/, '')
-    const meta = await getMeta(id)
-    const writes: Array<Record<string, unknown>> = [
-      {
-        Update: {
-          TableName: tableName,
-          Key: { PK: eventPk(id), SK: memberSk(userId) },
-          UpdateExpression: 'SET #name = :name',
-          ConditionExpression: 'attribute_exists(PK)',
-          ExpressionAttributeNames: { '#name': 'name' },
-          ExpressionAttributeValues: { ':name': name },
-        },
-      },
-    ]
-    if (meta.organizerId === userId) {
-      writes.push({
-        Update: {
-          TableName: tableName,
-          Key: { PK: eventPk(id), SK: 'META' },
-          UpdateExpression: 'SET organizerName = :name',
-          ConditionExpression: 'organizerId = :user',
-          ExpressionAttributeValues: { ':name': name, ':user': userId },
-        },
-      })
-    }
-    await database.send(new TransactWriteCommand({ TransactItems: writes as never }))
-  }
-  return { id: userId, name }
+  const name = string(nameInput, 'Display name', 2, 60)
+  const result = await pool.query('UPDATE users SET name=$2 WHERE id=$1 RETURNING id,name,email', [userId,name])
+  if (!result.rowCount) fail(404, 'user_not_found', 'This account was not found.')
+  return { id: result.rows[0].id, name: result.rows[0].name }
+}
+
+export async function participantProfile(userId: string) {
+  const result = await pool.query('SELECT id,name,email FROM users WHERE id=$1', [userId])
+  const user = result.rows[0]
+  if (!user) throw new ApiError(401, 'not_authenticated', 'Sign in to continue.')
+  return { id: user.id, name: user.name, email: user.email, city: '', country: '', provider: 'email' }
 }

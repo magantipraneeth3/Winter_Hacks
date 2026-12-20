@@ -1,61 +1,66 @@
-# Santa backend
+# Secret Santa API
 
-AWS CDK backend for the Secret Santa React app. It provisions Amazon Cognito for email/password accounts, an API Gateway HTTP API, one Node.js Lambda API handler, and DynamoDB for exchange data. The frontend uses AWS Amplify Auth to manage Cognito sign-in and tokens.
+Express API deployed as a Render web service. It uses Render PostgreSQL for accounts, exchanges, participant details, wishlists, and private assignment records. The Vercel frontend calls this API with a signed bearer token.
 
-## Deploy
+pgAdmin 4 is a database administration client. It connects to PostgreSQL; it does not host the database. The included Render Blueprint provisions both the API and PostgreSQL.
 
-Requirements: Node.js 22 or newer, an AWS account, AWS CLI credentials, and an AWS region.
+## Deploy on Render
 
-```sh
-npm install
-npm run build
-npx cdk synth
-npx cdk bootstrap
-npx cdk deploy
-```
+1. Push the repository containing the frontend and backend folders.
+2. In Render, create or sync a Blueprint from the repository root. The root render.yaml points the Node service to the backend folder.
+3. Set CORS_ORIGINS to the exact Vercel origin, for example https://secret-santa.vercel.app. If you do not know the final URL yet, set localhost for the first deploy, then replace it with the Vercel origin and redeploy.
+4. Set SMTP_URL and MAIL_FROM to a transactional email provider. These send account verification and password reset codes. Google sign-in is optional.
+5. Deploy the Blueprint. Render sets DATABASE_URL from the private Postgres connection string and generates JWT_SECRET.
+6. Copy the API service URL, such as https://secret-santa-api.onrender.com, into Vercel as VITE_API_BASE_URL.
 
-`cdk deploy` creates billable AWS resources. Copy the stack outputs to the frontend `frontend/.env`:
+The root Blueprint uses a paid Postgres plan to avoid the 30-day expiry of Render Free Postgres. Review the plan and cost in Render before creating it.
 
-| Stack output | Frontend variable |
+## Local development
+
+Use Node.js 22.12 or newer and a local PostgreSQL database. Copy .env.example to .env, set DATABASE_URL and a random JWT_SECRET of at least 32 characters, then run:
+
+    npm ci
+    npm run dev
+
+The server creates the schema on startup. In development, if SMTP is not configured, verification codes are printed to the backend terminal. In production, SMTP settings are required for signup and password reset.
+
+## pgAdmin 4 connection
+
+In Render, open the Postgres instance and use its Apps page to deploy the pgAdmin app, which connects through Render's private network. Alternatively, for pgAdmin installed on your computer, copy the External Database URL and create a server connection using its host, port, database, username, and password. Require SSL for the external connection. Keep the API DATABASE_URL set to Render's internal connection URL. Never put either database URL in the frontend or commit it to Git.
+
+## API routes
+
+All exchange and profile routes require Authorization: Bearer JWT.
+
+| Route | Purpose |
 | --- | --- |
-| `ApiUrl` | `VITE_API_BASE_URL` |
-| `UserPoolId` | `VITE_COGNITO_USER_POOL_ID` |
-| `UserPoolClientId` | `VITE_COGNITO_USER_POOL_CLIENT_ID` |
-| `HostedUiDomain` | `VITE_COGNITO_DOMAIN` |
+| GET /health | Render health check |
+| POST /auth/signup | Create account and send verification code |
+| POST /auth/confirm | Verify email code |
+| POST /auth/resend | Resend verification code |
+| POST /auth/login | Sign in and receive API JWT |
+| POST /auth/forgot | Send password reset code |
+| POST /auth/reset | Set a new password |
+| POST /auth/google | Verify Google ID credential when Google OAuth is configured |
+| GET /auth/me | Read the signed-in profile |
+| GET /exchanges | List exchanges for the signed-in user |
+| POST /exchanges | Create exchange and organizer membership |
+| GET /exchanges/{id} | Read roster and caller's private participant data |
+| PATCH /exchanges/{id} | Organizer edits exchange before the draw |
+| DELETE /exchanges/{id} | Delete an exchange as its organizer |
+| GET /join?code=... | Preview an invitation |
+| POST /join | Join an exchange |
+| PUT /exchanges/{id}/me | Update own details, preferences, note, and exclusions |
+| PUT /exchanges/{id}/me/wishlist | Update own private wishlist |
+| POST /exchanges/{id}/draw | Generate a constrained draw |
+| GET /exchanges/{id}/assignment | Read draw state and recipient after reveal |
+| POST /exchanges/{id}/assignment/reveal | Reveal only the caller's recipient |
+| POST /exchanges/{id}/leave | Leave before the draw |
+| DELETE /exchanges/{id}/participants/{participantId} | Organizer removes a participant |
+| PATCH /profile | Update account display name |
 
-The default allowed origins include Vite on ports 5173 and 5174. Set `CORS_ORIGINS` to comma-separated production origins before synth/deploy to replace those defaults. Set `COGNITO_DOMAIN_PREFIX` to an unused lowercase domain prefix before deployment if the generated default is already taken in your AWS region.
+## Privacy and matching
 
-Email/password authentication and verification are ready after deployment. The stack creates a Cognito hosted UI domain and configures its OAuth callback URLs. To enable the Google button, configure Google as an identity provider in the deployed Cognito user pool, add the provider to the app client, and set the frontend `VITE_COGNITO_DOMAIN` to the `HostedUiDomain` output. Use the Cognito `/oauth2/idpresponse` URL as the Google OAuth callback.
+Passwords and one-time codes are hashed. The API never returns the full assignment map. Other participants' wishlists, preferences, notes, and exclusions are omitted from roster responses. Draws use randomized bipartite matching and honor each giver's exclusions.
 
-## API
-
-All routes except `GET /health` require a Cognito JWT in `Authorization: Bearer <token>`.
-
-| Method and path | Purpose |
-| --- | --- |
-| `GET /health` | Health check |
-| `GET /exchanges` | List exchanges the signed-in user belongs to |
-| `POST /exchanges` | Create an exchange and organizer membership |
-| `GET /exchanges/{id}` | Read an exchange roster and the caller’s own private details |
-| `PATCH /exchanges/{id}` | Organizer edits or opens/closes registration before the draw |
-| `DELETE /exchanges/{id}` | Organizer deletes the exchange and its records |
-| `GET /join?code=...` | Read an invitation preview |
-| `POST /join` | Join by invitation code |
-| `PUT /exchanges/{id}/me` | Update own location, preferences, note, and pre-draw exclusions |
-| `PUT /exchanges/{id}/me/wishlist` | Update own private wishlist |
-| `POST /exchanges/{id}/draw` | Organizer starts a constrained draw after closing registration |
-| `GET /exchanges/{id}/assignment` | Check draw/reveal state; returns recipient details only after reveal |
-| `POST /exchanges/{id}/assignment/reveal` | Reveal only the signed-in participant’s recipient and wishlist |
-| `POST /exchanges/{id}/leave` | Leave before the draw |
-| `DELETE /exchanges/{id}/participants/{participantId}` | Organizer removes a participant, including a secrecy-safe late rematch |
-| `PATCH /profile` | Update the signed-in user’s name in exchange records |
-
-The DynamoDB table stores event metadata, participant profiles, and giver-specific assignment records under separate sort-key prefixes. It does not provide an endpoint that reads or returns the whole assignment map. The Lambda role is scoped to the one table.
-
-## Draw and dropout behavior
-
-A complete assignment is found with randomized bipartite matching. Every participant gives to one other participant, every participant receives once, and that participant’s own exclusions are enforced. An impossible constraint set returns a conflict without writing assignments.
-
-After a draw, the organizer can remove a participant. All assignments already revealed to their givers are fixed. Unrevealed assignments are rematched around the dropout. If an already revealed assignment points to the dropout, or if the remaining exclusions have no complete rematch, the operation returns a conflict and makes no changes. The assignment map remains server-side throughout.
-
-Exchanges are limited to 30 participants so the bounded delete and rematch transactions remain within DynamoDB’s 100-item transaction limit. The table uses AWS-managed encryption, point-in-time recovery, and a retain policy on stack removal.
+After a draw, a late dropout triggers a rematch around assignments already revealed to their givers. The operation is rejected without changes if the dropout has already been revealed as someone's recipient or a complete safe rematch is impossible. Exchanges are limited to 30 participants.
