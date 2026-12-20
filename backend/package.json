@@ -1,0 +1,26 @@
+{
+  "name": "santa-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Cognito-authenticated Secret Santa API on AWS Lambda and DynamoDB",
+  "scripts": {
+    "build": "tsc --noEmit",
+    "synth": "cdk synth",
+    "deploy": "cdk deploy",
+    "diff": "cdk diff"
+  },
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.900.0",
+    "@aws-sdk/lib-dynamodb": "^3.900.0",
+    "aws-cdk-lib": "^2.269.0",
+    "constructs": "^10.4.2"
+  },
+  "devDependencies": {
+    "@types/aws-lambda": "^8.10.165",
+    "@types/node": "^22.19.0",
+    "aws-cdk": "^2.269.0",
+    "esbuild": "^0.27.0",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3"
+  }
+}
