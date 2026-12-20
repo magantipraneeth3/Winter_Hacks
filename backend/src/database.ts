@@ -26,7 +26,3 @@ export async function inTransaction<T>(work: (client: PoolClient) => Promise<T>)
     client.release()
   }
 }
-<<<<<<< HEAD
-
-=======
->>>>>>> 091faa7b914e6a30230e6117b2370cdff92f8e27

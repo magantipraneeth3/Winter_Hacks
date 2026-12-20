@@ -6,24 +6,14 @@ pgAdmin 4 is a database administration client. It connects to PostgreSQL; it doe
 
 ## Deploy on Render
 
-<<<<<<< HEAD
-1. Push the repository containing the frontend and backend folders.
-2. In Render, create or sync a Blueprint from the repository root. The root render.yaml points the Node service to the backend folder.
-3. Set CORS_ORIGINS to the exact Vercel origin, for example https://secret-santa.vercel.app. If you do not know the final URL yet, set localhost for the first deploy, then replace it with the Vercel origin and redeploy.
-=======
 1. Push this backend folder to a Git repository.
 2. In Render, create a Blueprint from that repository and select render.yaml.
 3. Set CORS_ORIGINS to the exact Vercel origin, for example https://secret-santa.vercel.app. If you do not know the final URL yet, set it after the first Vercel deployment and redeploy the backend.
->>>>>>> 091faa7b914e6a30230e6117b2370cdff92f8e27
 4. Set SMTP_URL and MAIL_FROM to a transactional email provider. These send account verification and password reset codes. Google sign-in is optional.
 5. Deploy the Blueprint. Render sets DATABASE_URL from the private Postgres connection string and generates JWT_SECRET.
 6. Copy the API service URL, such as https://secret-santa-api.onrender.com, into Vercel as VITE_API_BASE_URL.
 
-<<<<<<< HEAD
-The root Blueprint uses a paid Postgres plan to avoid the 30-day expiry of Render Free Postgres. Review the plan and cost in Render before creating it.
-=======
 The Blueprint uses a paid Postgres plan to avoid the 30-day expiry of Render Free Postgres. Review the plan and cost in Render before creating it.
->>>>>>> 091faa7b914e6a30230e6117b2370cdff92f8e27
 
 ## Local development
 

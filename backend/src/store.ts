@@ -412,16 +412,6 @@ export async function updateProfileName(userId: string, nameInput: unknown) {
   const result = await pool.query('UPDATE users SET name=$2 WHERE id=$1 RETURNING id,name,email', [userId,name])
   if (!result.rowCount) fail(404, 'user_not_found', 'This account was not found.')
   return { id: result.rows[0].id, name: result.rows[0].name }
-<<<<<<< HEAD
-}
-
-export async function participantProfile(userId: string) {
-  const result = await pool.query('SELECT id,name,email FROM users WHERE id=$1', [userId])
-  const user = result.rows[0]
-  if (!user) throw new ApiError(401, 'not_authenticated', 'Sign in to continue.')
-  return { id: user.id, name: user.name, email: user.email, city: '', country: '', provider: 'email' }
-=======
->>>>>>> 091faa7b914e6a30230e6117b2370cdff92f8e27
 }
 
 export async function participantProfile(userId: string) {

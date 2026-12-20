@@ -23,7 +23,3 @@ start().catch((error: unknown) => {
   console.error('Secret Santa API could not start.', error)
   process.exitCode = 1
 })
-<<<<<<< HEAD
-
-=======
->>>>>>> 091faa7b914e6a30230e6117b2370cdff92f8e27
