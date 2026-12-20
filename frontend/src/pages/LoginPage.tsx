@@ -143,33 +143,16 @@ function normalizeEmail(value: string): string {
 
 // Validate standard email addresses.
 
+
 function validEmail(value: string): boolean {
   const email = normalizeEmail(value)
 
   if (!email || email.length > 254) return false
 
-  const parts = email.split('@')
-  if (parts.length !== 2) return false
-
-  const [local, domain] = parts
-
-  if (!local || !domain || local.length > 64) return false
-  if (/\s/.test(email)) return false
-
-  if (
-    local.startsWith('.') ||
-    local.endsWith('.') ||
-    local.includes('..')
-  ) {
-    return false
-  }
-
-  const emailRegex =
-    /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/i
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
 
   return emailRegex.test(email)
 }
-
 
 // Minimum 8 characters with uppercase, lowercase, number and symbol.
 function strongPassword(value: string): boolean {
