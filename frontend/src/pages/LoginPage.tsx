@@ -45,7 +45,7 @@ type LocationState = {
   email?: string
 }
 
-function getErrorCode(error: unknown) {
+function getErrorCode(error: unknown): string {
   if (typeof error !== 'object' || error === null || !('code' in error)) {
     return ''
   }
@@ -57,12 +57,12 @@ function getErrorCode(error: unknown) {
     : ''
 }
 
-function describeAuthError(error: unknown) {
+function describeAuthError(error: unknown): string {
   const code = getErrorCode(error)
   const message = error instanceof Error ? error.message.toLowerCase() : ''
 
   if (code === 'auth_not_configured' || code === 'api_not_configured') {
-    return 'The API is not configured yet. Add VITE_API_BASE_URL to frontend/.env.'
+    return 'The API is not configured yet. Check VITE_API_BASE_URL.'
   }
 
   if (
@@ -103,7 +103,7 @@ function describeAuthError(error: unknown) {
     code === 'InvalidPasswordException' ||
     message.includes('password should')
   ) {
-    return 'Your password does not meet the password policy. Use at least 8 characters with uppercase, lowercase, a number and a symbol.'
+    return 'Use at least 8 characters with uppercase, lowercase, a number and a symbol.'
   }
 
   if (message.includes('failed to fetch')) {
@@ -115,7 +115,7 @@ function describeAuthError(error: unknown) {
     : 'Authentication could not be completed. Please try again.'
 }
 
-function describeGoogleError(error: unknown) {
+function describeGoogleError(error: unknown): string {
   const code = getErrorCode(error)
   const message = error instanceof Error ? error.message.toLowerCase() : ''
 
@@ -130,6 +130,50 @@ function describeGoogleError(error: unknown) {
   return error instanceof Error && error.message
     ? error.message
     : 'Google sign-in could not be completed. Please try again.'
+}
+
+// Normalize email before validation and authentication.
+function normalizeEmail(value: string): string {
+  return value
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '')
+    .trim()
+    .toLowerCase()
+}
+
+// Validate standard email addresses.
+function validEmail(value: string): boolean {
+  const email = normalizeEmail(value)
+
+  if (!email || email.length > 254) return false
+
+  const parts = email.split('@')
+
+  if (parts.length !== 2) return false
+
+  const [local, domain] = parts
+
+  if (!local || !domain || local.length > 64) return false
+  if (/\s/.test(email)) return false
+  if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) {
+    return false
+  }
+
+  const emailRegex =
+    /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i
+
+  return emailRegex.test(email)
+}
+
+// Minimum 8 characters with uppercase, lowercase, number and symbol.
+function strongPassword(value: string): boolean {
+  return (
+    value.length >= 8 &&
+    /[A-Z]/.test(value) &&
+    /[a-z]/.test(value) &&
+    /[0-9]/.test(value) &&
+    /[^A-Za-z0-9]/.test(value)
+  )
 }
 
 function GoogleSignInButton({
@@ -149,8 +193,13 @@ function GoogleSignInButton({
   useEffect(() => {
     if (!googleClientId || !containerRef.current) return
 
+    let script: HTMLScriptElement | null = null
+    let cancelled = false
+
     const render = () => {
-      if (!window.google || !containerRef.current) return
+      if (cancelled || !window.google || !containerRef.current) return
+
+      containerRef.current.replaceChildren()
 
       window.google.accounts.id.initialize({
         client_id: googleClientId,
@@ -170,18 +219,22 @@ function GoogleSignInButton({
       })
     }
 
-    const existing = document.getElementById('google-identity-services')
-
     if (window.google) {
       render()
-      return
+      return () => {
+        cancelled = true
+      }
     }
 
-    const script =
-      (existing as HTMLScriptElement | null) ??
-      document.createElement('script')
+    const existing = document.getElementById(
+      'google-identity-services'
+    ) as HTMLScriptElement | null
 
-    script.addEventListener('load', render, { once: true })
+    script = existing ?? document.createElement('script')
+
+    const handleLoad = () => render()
+
+    script.addEventListener('load', handleLoad)
 
     if (!existing) {
       script.id = 'google-identity-services'
@@ -190,35 +243,14 @@ function GoogleSignInButton({
       script.defer = true
       document.head.appendChild(script)
     }
+
+    return () => {
+      cancelled = true
+      script?.removeEventListener('load', handleLoad)
+    }
   }, [text])
 
   return <div className="login-google-button" ref={containerRef} />
-}
-
-// Normalize email before validation and authentication.
-function normalizeEmail(value: string) {
-  return value
-    .trim()
-    .replace(/[\u200B-\u200D\uFEFF]/g, '')
-    .toLowerCase()
-}
-
-// Accept standard email formats.
-function validEmail(value: string) {
-  const email = normalizeEmail(value)
-
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
-}
-
-// Minimum 8 characters with uppercase, lowercase, number and symbol.
-function strongPassword(value: string) {
-  return (
-    value.length >= 8 &&
-    /[A-Z]/.test(value) &&
-    /[a-z]/.test(value) &&
-    /[0-9]/.test(value) &&
-    /[^A-Za-z0-9]/.test(value)
-  )
 }
 
 export default function LoginPage({
@@ -303,17 +335,14 @@ export default function LoginPage({
 
     const normalizedEmail = normalizeEmail(email)
 
-    // Email validation
-    if (!validEmail(normalizedEmail)) {
+    if (!validEmail(email)) {
       setValidationError('Enter a valid email address.')
       emailInputRef.current?.focus()
       return
     }
 
-    // Keep normalized email in the form state.
     setEmail(normalizedEmail)
 
-    // Full name validation for signup.
     if (
       mode === 'signup' &&
       !awaitingEmailConfirmation &&
@@ -324,13 +353,11 @@ export default function LoginPage({
       return
     }
 
-    // Sign-in password validation.
     if (mode === 'signin' && !password) {
       setValidationError('Enter your password to continue.')
       return
     }
 
-    // Signup password validation.
     if (
       mode === 'signup' &&
       !awaitingEmailConfirmation &&
@@ -342,7 +369,6 @@ export default function LoginPage({
       return
     }
 
-    // Email confirmation and password reset code validation.
     if (
       (mode === 'signup' && awaitingEmailConfirmation) ||
       mode === 'reset'
@@ -353,7 +379,6 @@ export default function LoginPage({
       }
     }
 
-    // Confirm password and reset password validation.
     if (
       (mode === 'signup' && !awaitingEmailConfirmation) ||
       mode === 'reset'
@@ -381,7 +406,7 @@ export default function LoginPage({
         if (awaitingEmailConfirmation) {
           await confirmSignUp(
             normalizedEmail,
-            confirmationCode,
+            confirmationCode.trim(),
             password
           )
 
@@ -415,7 +440,7 @@ export default function LoginPage({
       } else {
         await updatePassword(
           normalizedEmail,
-          confirmationCode,
+          confirmationCode.trim(),
           password
         )
 
@@ -550,10 +575,7 @@ export default function LoginPage({
             noValidate
           >
             {mode === 'signup' && (
-              <label
-                className="field login-name-field"
-                htmlFor="auth-name"
-              >
+              <label className="field login-name-field" htmlFor="auth-name">
                 <span>Full name</span>
 
                 <input
@@ -573,10 +595,7 @@ export default function LoginPage({
               </label>
             )}
 
-            <label
-              className="field login-name-field"
-              htmlFor="auth-email"
-            >
+            <label className="field login-name-field" htmlFor="auth-email">
               <span>Email address</span>
 
               <input
@@ -665,9 +684,7 @@ export default function LoginPage({
                   <button
                     type="button"
                     className="password-visibility"
-                    onClick={() =>
-                      setShowPassword((shown) => !shown)
-                    }
+                    onClick={() => setShowPassword((shown) => !shown)}
                     aria-label={
                       showPassword ? 'Hide password' : 'Show password'
                     }
