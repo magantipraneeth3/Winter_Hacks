@@ -6,8 +6,9 @@
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
-    "noEmit": true,
+    "outDir": "dist",
+    "rootDir": "src",
     "types": ["node"]
   },
-  "include": ["bin/**/*.ts", "lib/**/*.ts", "src/**/*.ts"]
+  "include": ["src/**/*.ts"]
 }

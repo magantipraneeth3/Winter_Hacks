@@ -1,14 +1,17 @@
-import type { APIGatewayProxyEventV2, APIGatewayProxyStructuredResultV2 } from 'aws-lambda'
+import express, { type Request, type RequestHandler } from 'express'
+import cors from 'cors'
+import authRouter, { requireAuth } from './auth'
+import { ApiError } from './errors'
 import {
-  ApiError,
+  assignmentStatus,
   createExchange,
   deleteExchange,
-  getAssignmentStatus,
   getExchange,
   joinExchange,
   leaveExchange,
   listExchanges,
   lookupInvitation,
+  participantProfile,
   removeExchangeParticipant,
   revealAssignment,
   runDraw,
@@ -18,102 +21,78 @@ import {
   updateWishlist,
 } from './store'
 
-function json(statusCode: number, body: unknown): APIGatewayProxyStructuredResultV2 {
-  return {
-    statusCode,
-    headers: { 'content-type': 'application/json; charset=utf-8' },
-    body: JSON.stringify(body),
+type Handler = (req: Request, res: express.Response) => Promise<unknown>
+function asyncRoute(handler: Handler): RequestHandler {
+  return (req, res, next) => {
+    void handler(req, res).then((result) => {
+      if (!res.headersSent && result !== undefined) res.json(result)
+    }).catch(next)
   }
 }
 
-type AuthenticatedApiEvent = APIGatewayProxyEventV2 & {
-  requestContext: APIGatewayProxyEventV2['requestContext'] & {
-    authorizer?: { jwt?: { claims?: Record<string, unknown> } }
-  }
+function userId(req: Request) {
+  if (!req.auth?.id) throw new ApiError(401, 'not_authenticated', 'Sign in to continue.')
+  return req.auth.id
 }
 
-function identityFrom(event: AuthenticatedApiEvent) {
-  const claims = event.requestContext.authorizer?.jwt?.claims ?? {}
-  const id = typeof claims.sub === 'string' ? claims.sub : ''
-  if (!id) throw new ApiError(401, 'unauthorized', 'Sign in to continue.')
-  return {
-    id,
-    email: typeof claims.email === 'string' ? claims.email : '',
-    name: typeof claims.name === 'string' ? claims.name : '',
-  }
-}
-
-function bodyFrom(event: APIGatewayProxyEventV2) {
-  if (!event.body) return {}
-  if (event.body.length > 32_000) throw new ApiError(413, 'body_too_large', 'This request is too large.')
-  try {
-    const parsed: unknown = JSON.parse(event.isBase64Encoded ? Buffer.from(event.body, 'base64').toString('utf8') : event.body)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new ApiError(400, 'invalid_input', 'Request body must be a JSON object.')
-    }
-    return parsed as Record<string, unknown>
-  } catch (error) {
-    if (error instanceof ApiError) throw error
-    throw new ApiError(400, 'invalid_json', 'Request body must be valid JSON.')
-  }
-}
-
-function requiredPath(value: string | undefined, label: string) {
-  if (!value) throw new ApiError(400, 'invalid_path', `${label} is required.`)
+function pathParam(req: Request, name: string) {
+  const value = req.params[name]
+  if (typeof value !== 'string' || !value) throw new ApiError(400, 'invalid_path', `${name} is required.`)
   return value
 }
 
-export async function handler(event: AuthenticatedApiEvent): Promise<APIGatewayProxyStructuredResultV2> {
-  try {
-    const method = event.requestContext.http.method.toUpperCase()
-    const path = event.rawPath.replace(/\/+$/, '') || '/'
-    if (method === 'GET' && path === '/health') return json(200, { ok: true, service: 'secret-santa-api' })
-    const identity = identityFrom(event)
-    const body = bodyFrom(event)
+const app = express()
+app.disable('x-powered-by')
+app.set('trust proxy', 1)
+app.use(express.json({ limit: '32kb' }))
+const allowedOrigins = (process.env.CORS_ORIGINS ?? 'http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174')
+  .split(',').map((origin) => origin.trim()).filter(Boolean)
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.includes(origin)) return callback(null, true)
+    callback(new ApiError(403, 'cors_origin_denied', 'This frontend origin is not allowed by the API.'))
+  },
+  allowedHeaders: ['authorization', 'content-type'],
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  maxAge: 3600,
+}))
 
-    if (path === '/join') {
-      if (method === 'GET') return json(200, await lookupInvitation(event.queryStringParameters?.code))
-      if (method === 'POST') return json(200, await joinExchange(identity, body.code, body))
-    }
-    if (path === '/profile' && method === 'PATCH') {
-      return json(200, await updateProfileName(identity.id, body.name))
-    }
-    if (path === '/exchanges') {
-      if (method === 'GET') return json(200, { exchanges: await listExchanges(identity.id) })
-      if (method === 'POST') return json(201, await createExchange(identity, body))
-    }
+app.get('/health', (_req, res) => res.json({ ok: true, service: 'secret-santa-api' }))
+app.use('/auth', authRouter)
 
-    const id = event.pathParameters?.id
-    const eventId = requiredPath(id, 'Exchange ID')
-    if (event.pathParameters?.participantId && method === 'DELETE') {
-      return json(200, await removeExchangeParticipant(
-        eventId,
-        identity.id,
-        requiredPath(event.pathParameters.participantId, 'Participant ID'),
-      ))
-    }
-    const suffix = path.slice(`/exchanges/${eventId}`.length)
-    if (suffix === '' || suffix === '/') {
-      if (method === 'GET') return json(200, await getExchange(eventId, identity.id))
-      if (method === 'PATCH') return json(200, await updateExchange(eventId, identity.id, body))
-      if (method === 'DELETE') return json(200, await deleteExchange(eventId, identity.id))
-    }
-    if (suffix === '/draw' && method === 'POST') return json(200, await runDraw(eventId, identity.id))
-    if (suffix === '/assignment' && method === 'GET') {
-      const status = await getAssignmentStatus(eventId, identity.id)
-      return json(200, status.revealed ? await revealAssignment(eventId, identity.id) : status)
-    }
-    if (suffix === '/assignment/reveal' && method === 'POST') {
-      return json(200, await revealAssignment(eventId, identity.id))
-    }
-    if (suffix === '/me' && method === 'PUT') return json(200, await updateMyDetails(eventId, identity.id, body))
-    if (suffix === '/me/wishlist' && method === 'PUT') return json(200, await updateWishlist(eventId, identity.id, body))
-    if (suffix === '/leave' && method === 'POST') return json(200, await leaveExchange(eventId, identity.id))
+app.get('/join', requireAuth, asyncRoute((req, res) => lookupInvitation(req.query.code)))
+app.post('/join', requireAuth, asyncRoute((req) => joinExchange(userId(req), req.body?.code, req.body ?? {})))
+app.patch('/profile', requireAuth, asyncRoute((req) => updateProfileName(userId(req), req.body?.name)))
+app.get('/profile', requireAuth, asyncRoute((req) => participantProfile(userId(req))))
+app.get('/exchanges', requireAuth, asyncRoute(async (req, res) => {
+  res.json({ exchanges: await listExchanges(userId(req)) })
+}))
+app.post('/exchanges', requireAuth, asyncRoute((req, res) => createExchange(userId(req), req.body ?? {})))
+app.get('/exchanges/:id', requireAuth, asyncRoute((req) => getExchange(pathParam(req, 'id'), userId(req))))
+app.patch('/exchanges/:id', requireAuth, asyncRoute((req) => updateExchange(pathParam(req, 'id'), userId(req), req.body ?? {})))
+app.delete('/exchanges/:id', requireAuth, asyncRoute((req) => deleteExchange(pathParam(req, 'id'), userId(req))))
+app.post('/exchanges/:id/draw', requireAuth, asyncRoute((req) => runDraw(pathParam(req, 'id'), userId(req))))
+app.get('/exchanges/:id/assignment', requireAuth, asyncRoute((req) => assignmentStatus(pathParam(req, 'id'), userId(req))))
+app.post('/exchanges/:id/assignment/reveal', requireAuth, asyncRoute((req) => revealAssignment(pathParam(req, 'id'), userId(req))))
+app.put('/exchanges/:id/me', requireAuth, asyncRoute((req) => updateMyDetails(pathParam(req, 'id'), userId(req), req.body ?? {})))
+app.put('/exchanges/:id/me/wishlist', requireAuth, asyncRoute((req) => updateWishlist(pathParam(req, 'id'), userId(req), req.body ?? {})))
+app.post('/exchanges/:id/leave', requireAuth, asyncRoute((req) => leaveExchange(pathParam(req, 'id'), userId(req))))
+app.delete('/exchanges/:id/participants/:participantId', requireAuth, asyncRoute((req) =>
+  removeExchangeParticipant(pathParam(req, 'id'), userId(req), pathParam(req, 'participantId')),
+))
 
-    throw new ApiError(404, 'route_not_found', 'This API route was not found.')
-  } catch (error) {
-    if (error instanceof ApiError) return json(error.statusCode, { error: error.code, message: error.message })
-    console.error('Secret Santa API request failed.', error)
-    return json(500, { error: 'internal_error', message: 'The request could not be completed.' })
+app.use((_req, res) => res.status(404).json({ error: 'route_not_found', message: 'This API route was not found.' }))
+app.use((error: unknown, _req: Request, res: express.Response, _next: express.NextFunction) => {
+  if (error instanceof ApiError) {
+    res.status(error.statusCode).json({ error: error.code, message: error.message })
+    return
   }
-}
+  if (typeof error === 'object' && error !== null && 'type' in error && error.type === 'entity.parse.failed') {
+    res.status(400).json({ error: 'invalid_json', message: 'Request body must be valid JSON.' })
+    return
+  }
+  console.error('Secret Santa API request failed.', error)
+  res.status(500).json({ error: 'internal_error', message: 'The request could not be completed.' })
+})
+
+export default app

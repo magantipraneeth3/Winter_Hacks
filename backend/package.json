@@ -1,25 +1,35 @@
 {
   "name": "santa-backend",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "Cognito-authenticated Secret Santa API on AWS Lambda and DynamoDB",
+  "description": "Secret Santa API for Render, PostgreSQL, and Vercel",
+  "main": "dist/server.js",
   "scripts": {
-    "build": "tsc --noEmit",
-    "synth": "cdk synth",
-    "deploy": "cdk deploy",
-    "diff": "cdk diff"
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "dev": "tsx watch src/server.ts",
+    "db:init": "tsx src/init-db.ts"
+  },
+  "engines": {
+    "node": ">=22.12.0"
   },
   "dependencies": {
-    "@aws-sdk/client-dynamodb": "^3.900.0",
-    "@aws-sdk/lib-dynamodb": "^3.900.0",
-    "aws-cdk-lib": "^2.269.0",
-    "constructs": "^10.4.2"
+    "bcryptjs": "^3.0.2",
+    "cors": "^2.8.5",
+    "dotenv": "^16.6.1",
+    "express": "^5.1.0",
+    "google-auth-library": "^10.2.1",
+    "jsonwebtoken": "^9.0.2",
+    "nodemailer": "^7.0.5",
+    "pg": "^8.16.3"
   },
   "devDependencies": {
-    "@types/aws-lambda": "^8.10.165",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.3",
+    "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^22.19.0",
-    "aws-cdk": "^2.269.0",
-    "esbuild": "^0.27.0",
+    "@types/nodemailer": "^6.4.17",
+    "@types/pg": "^8.15.5",
     "tsx": "^4.20.6",
     "typescript": "^5.9.3"
   }
