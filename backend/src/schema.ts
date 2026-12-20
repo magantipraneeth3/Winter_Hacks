@@ -58,4 +58,7 @@ CREATE TABLE IF NOT EXISTS assignments (
 CREATE INDEX IF NOT EXISTS participants_by_user ON participants (user_id, joined_at DESC);
 CREATE INDEX IF NOT EXISTS assignments_by_recipient ON assignments (exchange_id, recipient_id);
 `
+<<<<<<< HEAD
 
+=======
+>>>>>>> 091faa7b914e6a30230e6117b2370cdff92f8e27

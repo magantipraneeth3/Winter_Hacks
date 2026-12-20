@@ -8,4 +8,7 @@ export class ApiError extends Error {
 export function fail(status: number, code: string, message: string): never {
   throw new ApiError(status, code, message)
 }
+<<<<<<< HEAD
 
+=======
+>>>>>>> 091faa7b914e6a30230e6117b2370cdff92f8e27

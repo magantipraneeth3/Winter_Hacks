@@ -13,4 +13,7 @@ main().catch((error: unknown) => {
 }).finally(async () => {
   await pool.end()
 })
+<<<<<<< HEAD
 
+=======
+>>>>>>> 091faa7b914e6a30230e6117b2370cdff92f8e27
