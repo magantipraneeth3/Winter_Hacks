@@ -1,4 +1,4 @@
-import { randomInt, randomUUID } from 'node:crypto'
+import { randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { Router, type Request, type RequestHandler } from 'express'
 import bcrypt from 'bcryptjs'
 import jwt from 'jsonwebtoken'
@@ -37,14 +37,14 @@ function text(value: unknown, label: string, min: number, max: number) {
 
 function emailValue(value: unknown) {
   const email = text(value, 'Email', 3, 254).toLowerCase()
-  if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) fail(400, 'invalid_email', 'Enter a valid email address.')
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'invalid_email', 'Enter a valid email address.')
   return email
 }
 
 function passwordValue(value: unknown) {
-  const password = text(value, 'Password', 12, 200)
-  if (!/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/\\d/.test(password) || !/[^A-Za-z0-9]/.test(password)) {
-    fail(400, 'weak_password', 'Use at least 12 characters with uppercase and lowercase letters, a number, and a symbol.')
+  const password = text(value, 'Password', 8, 200)
+  if (!/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/\d/.test(password) || !/[^A-Za-z0-9]/.test(password)) {
+    fail(400, 'weak_password', 'Use at least 8 characters with uppercase and lowercase letters, a number, and a symbol.')
   }
   return password
 }
@@ -59,7 +59,7 @@ function createToken(user: { id: string; email: string }) {
 }
 
 export const requireAuth: RequestHandler = (req, _res, next) => {
-  const match = req.header('authorization')?.match(/^Bearer\\s+(.+)$/i)
+  const match = req.header('authorization')?.match(/^Bearer\s+(.+)$/i)
   if (!match) return next(new ApiError(401, 'not_authenticated', 'Sign in to continue.'))
   try {
     const payload = jwt.verify(match[1], jwtSecret, { issuer: 'secret-santa-api', audience: 'secret-santa-web' })
@@ -72,6 +72,25 @@ export const requireAuth: RequestHandler = (req, _res, next) => {
     next(new ApiError(401, 'not_authenticated', 'Your session expired. Sign in again.'))
   }
 }
+
+async function sendResetLink(to: string, link: string) {
+  if (!emailTransport || !emailFrom) {
+    if (process.env.NODE_ENV !== 'production') {
+      console.info(`[local email] ${to}: password reset link ${link}`)
+      return
+    }
+    fail(503, 'email_not_configured', 'Password recovery email is not configured. Add SMTP_URL and MAIL_FROM on the backend service.')
+  }
+  await emailTransport.sendMail({
+    from: emailFrom,
+    to,
+    subject: 'Reset your Secret Santa password',
+    text: `Use this link to reset your Secret Santa password. It expires in 15 minutes: ${link}`,
+    html: `<p>Use this link to reset your Secret Santa password:</p><p><a href="${link}">Reset password</a></p><p>This link expires in 15 minutes.</p>`,
+  })
+}
+
+function newResetToken() { return randomBytes(32).toString('base64url') }
 
 async function sendCode(to: string, subject: string, code: string) {
   if (!emailTransport || !emailFrom) {
@@ -97,13 +116,12 @@ router.post('/signup', route(async (req, res) => {
   const email = emailValue(req.body?.email)
   const password = passwordValue(req.body?.password)
   const id = randomUUID()
-  const code = newCode()
-  const [passwordHash, codeHash] = await Promise.all([bcrypt.hash(password, 12), bcrypt.hash(code, 10)])
+  const passwordHash = await bcrypt.hash(password, 12)
   try {
     await pool.query(
-      `INSERT INTO users (id, name, email, password_hash, verification_code_hash, verification_expires_at)
-       VALUES ($1, $2, $3, $4, $5, now() + interval '15 minutes')`,
-      [id, name, email, passwordHash, codeHash],
+      `INSERT INTO users (id, name, email, password_hash, email_verified)
+       VALUES ($1, $2, $3, $4, true)`,
+      [id, name, email, passwordHash],
     )
   } catch (error) {
     if (typeof error === 'object' && error !== null && 'code' in error && error.code === '23505') {
@@ -111,13 +129,8 @@ router.post('/signup', route(async (req, res) => {
     }
     throw error
   }
-  try {
-    await sendCode(email, 'Verify your Secret Santa account', code)
-  } catch (error) {
-    await pool.query('DELETE FROM users WHERE id = $1', [id])
-    throw error
-  }
-  res.status(201).json({ needsConfirmation: true })
+  const user = { id, name, email }
+  res.status(201).json({ accessToken: createToken(user), profile: { ...user, provider: 'email' } })
 }))
 
 router.post('/confirm', route(async (req, res) => {
@@ -173,20 +186,27 @@ router.post('/forgot', route(async (req, res) => {
   const result = await pool.query('SELECT id, email_verified FROM users WHERE email = $1', [email])
   const user = result.rows[0]
   if (user?.email_verified) {
-    const code = newCode()
-    const codeHash = await bcrypt.hash(code, 10)
+    const token = newResetToken()
+    const tokenHash = await bcrypt.hash(token, 10)
     await pool.query(
       "UPDATE users SET reset_code_hash = $2, reset_expires_at = now() + interval '15 minutes' WHERE id = $1",
-      [user.id, codeHash],
+      [user.id, tokenHash],
     )
-    await sendCode(email, 'Reset your Secret Santa password', code)
+    const configuredOrigin = process.env.FRONTEND_URL?.trim()
+      || process.env.CORS_ORIGINS?.split(',')[0]?.trim()
+      || (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:5173')
+    if (!configuredOrigin) fail(503, 'frontend_not_configured', 'Set FRONTEND_URL or CORS_ORIGINS so the reset email can link back to the app.')
+    const link = new URL('/reset-password', configuredOrigin)
+    link.searchParams.set('email', email)
+    link.searchParams.set('token', token)
+    await sendResetLink(email, link.toString())
   }
   res.json({ sent: true })
 }))
 
 router.post('/reset', route(async (req, res) => {
   const email = emailValue(req.body?.email)
-  const code = text(req.body?.code, 'Password reset code', 6, 6)
+  const code = text(req.body?.token ?? req.body?.code, 'Password reset link token', 6, 200)
   const password = passwordValue(req.body?.password)
   const result = await pool.query(
     'SELECT id, reset_code_hash, reset_expires_at FROM users WHERE email = $1 AND email_verified = true',
@@ -196,7 +216,7 @@ router.post('/reset', route(async (req, res) => {
   if (!user || !user.reset_code_hash || !user.reset_expires_at
     || new Date(user.reset_expires_at).getTime() < Date.now()
     || !await bcrypt.compare(code, user.reset_code_hash)) {
-    fail(400, 'CodeMismatchException', 'That reset code is invalid or expired. Request a new code and try again.')
+    fail(400, 'CodeMismatchException', 'That password reset link is invalid or expired. Request a new one and try again.')
   }
   const passwordHash = await bcrypt.hash(password, 12)
   await pool.query(
@@ -217,7 +237,7 @@ router.post('/google', route(async (req, res) => {
   const result = await pool.query(
     `INSERT INTO users (id, name, email, email_verified)
      VALUES ($1, $2, $3, true)
-     ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name, email_verified = true
+     ON CONFLICT (email) DO UPDATE SET email_verified = true
      RETURNING id, name, email`,
     [randomUUID(), name, email],
   )
@@ -226,10 +246,10 @@ router.post('/google', route(async (req, res) => {
 }))
 
 router.get('/me', requireAuth, route(async (req, res) => {
-  const result = await pool.query('SELECT id, name, email FROM users WHERE id = $1', [req.auth?.id])
+  const result = await pool.query('SELECT id, name, email, password_hash FROM users WHERE id = $1', [req.auth?.id])
   const user = result.rows[0]
   if (!user) fail(401, 'not_authenticated', 'Sign in to continue.')
-  res.json({ id: user.id, name: user.name, email: user.email, city: '', country: '', provider: 'email' })
+  res.json({ id: user.id, name: user.name, email: user.email, city: '', country: '', provider: user.password_hash ? 'email' : 'google' })
 }))
 
 export default router

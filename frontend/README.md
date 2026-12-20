@@ -22,4 +22,4 @@ VITE_API_BASE_URL is public configuration and is included in the built frontend.
 
 ## Backend
 
-The backend folder is Santa backend. It contains a Render Blueprint that provisions the Express service and PostgreSQL database. Set SMTP_URL and MAIL_FROM on Render to enable email verification and password reset. The exchange data, constrained draws, assignment privacy, and late-dropout rematching are handled by the API.
+The backend folder is Santa backend. It contains a Render Blueprint that provisions the Express service and PostgreSQL database. Set SMTP_URL and MAIL_FROM on Render to enable password recovery email. Signup creates and signs in the account immediately. The exchange data, constrained draws, assignment privacy, and late-dropout rematching are handled by the API.

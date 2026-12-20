@@ -83,19 +83,16 @@ function describeAuthError(error: unknown): string {
     return 'That email and password do not match. Check them and try again.'
   }
 
-  if (
-    code === 'email_not_confirmed' ||
-    code === 'UserNotConfirmedException' ||
-    code === 'user_unconfirmed'
-  ) {
-    return 'Please confirm your email address before signing in.'
+  if (code === 'email_not_configured') {
+    return 'Password recovery email is not configured yet. Contact the site administrator.'
   }
 
-  if (
-    code === 'CodeMismatchException' ||
-    code === 'ExpiredCodeException'
-  ) {
-    return 'That confirmation code is invalid or expired. Request a new code and try again.'
+  if (code === 'frontend_not_configured') {
+    return 'The password recovery link cannot be created until the frontend URL is configured.'
+  }
+
+  if (code === 'CodeMismatchException' || code === 'ExpiredCodeException') {
+    return 'That password reset link is invalid or expired. Request a new link and try again.'
   }
 
   if (
@@ -262,22 +259,20 @@ export default function LoginPage({
     signInWithGoogle,
     signInWithEmail,
     signUpWithEmail,
-    confirmSignUp,
-    resendSignUpCode,
     sendPasswordReset,
     updatePassword,
   } = useAppData()
 
   const locationState = location.state as LocationState | null
+  const resetToken = new URLSearchParams(location.search).get('token')?.trim() ?? ''
 
   const [name, setName] = useState(
     locationState?.prefillName ?? authNotice?.suggestedName ?? ''
   )
 
-  const [email, setEmail] = useState(locationState?.email ?? '')
-  const [confirmationCode, setConfirmationCode] = useState('')
-  const [awaitingEmailConfirmation, setAwaitingEmailConfirmation] =
-    useState(false)
+  const [email, setEmail] = useState(
+    locationState?.email ?? new URLSearchParams(location.search).get('email') ?? ''
+  )
 
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
@@ -323,143 +318,53 @@ export default function LoginPage({
     clearFeedback()
 
     const normalizedEmail = normalizeEmail(email)
-
     if (!validEmail(email)) {
       setValidationError('Enter a valid email address.')
       emailInputRef.current?.focus()
       return
     }
-
     setEmail(normalizedEmail)
 
-    if (
-      mode === 'signup' &&
-      !awaitingEmailConfirmation &&
-      (name.trim().length < 2 || !/[A-Za-z\p{L}]/u.test(name))
-    ) {
+    if (mode === 'signup' && (name.trim().length < 2 || !/[A-Za-z\p{L}]/u.test(name))) {
       setValidationError('Enter your full name to create an account.')
       nameInputRef.current?.focus()
       return
     }
-
     if (mode === 'signin' && !password) {
       setValidationError('Enter your password to continue.')
       return
     }
-
-    if (
-      mode === 'signup' &&
-      !awaitingEmailConfirmation &&
-      !strongPassword(password)
-    ) {
-      setValidationError(
-        'Password must be at least 8 characters and include uppercase, lowercase, a number and a special character.'
-      )
+    if (mode === 'reset' && !resetToken) {
+      setValidationError('Open the password reset link from your email, or request a new link.')
+      return
+    }
+    if ((mode === 'signup' || mode === 'reset') && !strongPassword(password)) {
+      setValidationError('Use at least 8 characters with uppercase and lowercase letters, a number, and a symbol.')
+      return
+    }
+    if ((mode === 'signup' || mode === 'reset') && password !== confirmPassword) {
+      setValidationError('Your passwords do not match.')
       return
     }
 
-    if (
-      (mode === 'signup' && awaitingEmailConfirmation) ||
-      mode === 'reset'
-    ) {
-      if (!confirmationCode.trim()) {
-        setValidationError('Enter the code sent to your email.')
-        return
-      }
-    }
-
-    if (
-      (mode === 'signup' && !awaitingEmailConfirmation) ||
-      mode === 'reset'
-    ) {
-      if (password !== confirmPassword) {
-        setValidationError('Your passwords do not match.')
-        return
-      }
-
-      if (!strongPassword(password)) {
-        setValidationError(
-          'Password must be at least 8 characters and include uppercase, lowercase, a number and a special character.'
-        )
-        return
-      }
-    }
-
     setIsSubmitting(true)
-
     try {
       if (mode === 'signin') {
         await signInWithEmail(normalizedEmail, password)
         navigate(redirectTarget, { replace: true })
       } else if (mode === 'signup') {
-        if (awaitingEmailConfirmation) {
-          await confirmSignUp(
-            normalizedEmail,
-            confirmationCode.trim(),
-            password
-          )
-
-          navigate(redirectTarget, { replace: true })
-        } else {
-          const needsConfirmation = await signUpWithEmail(
-            name.trim(),
-            normalizedEmail,
-            password
-          )
-
-          if (needsConfirmation) {
-            setAwaitingEmailConfirmation(true)
-            setSuccessMessage(
-              'Enter the verification code we sent to your email address.'
-            )
-          } else {
-            navigate(redirectTarget, { replace: true })
-          }
-        }
+        await signUpWithEmail(name.trim(), normalizedEmail, password)
+        navigate(redirectTarget, { replace: true })
       } else if (mode === 'forgot') {
         await sendPasswordReset(normalizedEmail)
-
-        navigate('/reset-password', {
-          replace: true,
-          state: {
-            email: normalizedEmail,
-            notice: 'Enter the password reset code we sent to your email.',
-          },
-        })
+        setSuccessMessage('If an account exists for this email, a password reset link is on its way.')
       } else {
-        await updatePassword(
-          normalizedEmail,
-          confirmationCode.trim(),
-          password
-        )
-
+        await updatePassword(normalizedEmail, resetToken, password)
         navigate('/login', {
           replace: true,
-          state: {
-            notice:
-              'Your password has been updated. Sign in with your new password.',
-          },
+          state: { notice: 'Your password has been updated. Sign in with your new password.' },
         })
       }
-    } catch (error: unknown) {
-      setRequestError(
-        mode === 'forgot'
-          ? 'We could not send a reset code right now. Check the email address and try again.'
-          : describeAuthError(error)
-      )
-    } finally {
-      setIsSubmitting(false)
-    }
-  }
-
-  const handleResendCode = async () => {
-    setRequestError('')
-    setSuccessMessage('')
-    setIsSubmitting(true)
-
-    try {
-      await resendSignUpCode(normalizeEmail(email))
-      setSuccessMessage('A new verification code is on its way.')
     } catch (error: unknown) {
       setRequestError(describeAuthError(error))
     } finally {
@@ -493,17 +398,18 @@ export default function LoginPage({
     mode === 'signup'
       ? 'Create your account and make room for a little holiday magic.'
       : mode === 'forgot'
-        ? 'Enter the email linked to your account and we’ll send a reset code.'
+        ? 'Enter the email linked to your account and we’ll send a secure reset link.'
         : mode === 'reset'
-          ? 'Enter the code sent to your email and choose a strong new password.'
+          ? resetToken
+            ? 'Choose a strong new password for your account.'
+            : 'Open the secure password reset link from your email.'
           : 'Sign in to open your exchanges and wishlists.'
 
   const busy = isSubmitting || isGoogleSubmitting || !authReady
 
   const showGoogle =
     Boolean(googleClientId) &&
-    (mode === 'signin' || mode === 'signup') &&
-    !awaitingEmailConfirmation
+    (mode === 'signin' || mode === 'signup')
 
   return (
     <PageMotion>
@@ -599,46 +505,18 @@ export default function LoginPage({
                 placeholder="you@example.com"
                 autoComplete="email"
                 required
-                disabled={
-                  busy ||
-                  (mode === 'signup' && awaitingEmailConfirmation)
-                }
-                readOnly={
-                  mode === 'signup' && awaitingEmailConfirmation
-                }
+                disabled={busy || (mode === 'reset' && Boolean(resetToken))}
+                readOnly={mode === 'reset' && Boolean(resetToken)}
               />
             </label>
 
-            {((mode === 'signup' && awaitingEmailConfirmation) ||
-              mode === 'reset') && (
-              <label
-                className="field login-name-field"
-                htmlFor="auth-confirmation-code"
-              >
-                <span>
-                  {mode === 'reset'
-                    ? 'Password reset code'
-                    : 'Email verification code'}
-                </span>
-
-                <input
-                  id="auth-confirmation-code"
-                  value={confirmationCode}
-                  onChange={(event) => {
-                    setConfirmationCode(event.target.value.trim())
-                    clearFeedback()
-                  }}
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  required
-                  disabled={busy}
-                />
-              </label>
+            {mode === 'reset' && !resetToken && (
+              <p className="login-inline-hint" role="status">
+                Open the reset link from your email to choose a new password. <Link to="/forgot-password">Request another link</Link>.
+              </p>
             )}
 
-            {(mode === 'signin' ||
-              (mode === 'signup' && !awaitingEmailConfirmation) ||
-              mode === 'reset') && (
+            {(mode === 'signin' || mode === 'signup' || (mode === 'reset' && Boolean(resetToken))) && (
               <label
                 className="field login-name-field"
                 htmlFor="auth-password"
@@ -688,8 +566,7 @@ export default function LoginPage({
               </label>
             )}
 
-            {((mode === 'signup' && !awaitingEmailConfirmation) ||
-              mode === 'reset') && (
+            {(mode === 'signup' || (mode === 'reset' && Boolean(resetToken))) && (
               <label
                 className="field login-name-field"
                 htmlFor="auth-confirm-password"
@@ -741,16 +618,7 @@ export default function LoginPage({
               </div>
             )}
 
-            {mode === 'signup' && awaitingEmailConfirmation && (
-              <button
-                type="button"
-                className="text-button"
-                onClick={() => void handleResendCode()}
-                disabled={busy}
-              >
-                Resend verification code
-              </button>
-            )}
+
 
             {validationError && (
               <p className="login-inline-hint" role="alert">
@@ -788,7 +656,7 @@ export default function LoginPage({
               </p>
             )}
 
-            <button
+            {!(mode === 'reset' && !resetToken) && <button
               type="submit"
               className="button button-primary login-submit"
               disabled={busy}
@@ -806,29 +674,25 @@ export default function LoginPage({
                   ? mode === 'signin'
                     ? 'Signing in…'
                     : mode === 'signup'
-                      ? awaitingEmailConfirmation
-                        ? 'Verifying email…'
-                        : 'Creating account…'
+                      ? 'Creating account…'
                       : mode === 'forgot'
-                        ? 'Sending code…'
+                        ? 'Sending reset link…'
                         : 'Updating password…'
                   : mode === 'signin'
                     ? 'Sign in'
                     : mode === 'signup'
-                      ? awaitingEmailConfirmation
-                        ? 'Verify email'
-                        : 'Create account'
+                      ? 'Create account'
                       : mode === 'forgot'
                         ? successMessage
-                          ? 'Resend reset code'
-                          : 'Send reset code'
+                          ? 'Resend reset link'
+                          : 'Send reset link'
                         : 'Update password'}
               </span>
 
               {!isSubmitting && (
                 <ArrowRight size={16} aria-hidden="true" />
               )}
-            </button>
+            </button>}
 
             {showGoogle && (
               <>
@@ -869,7 +733,7 @@ export default function LoginPage({
                 </>
               )}
 
-              {mode === 'signup' && !awaitingEmailConfirmation && (
+              {mode === 'signup' && (
                 <>
                   Already have an account?{' '}
                   <Link to="/login" onClick={clearFeedback}>

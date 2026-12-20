@@ -2,11 +2,9 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { AppData, Exchange, Participant, Profile } from './exchangeStore'
 import { AppDataContext, type AuthNoticeState } from './appData'
 import {
-  confirmEmailSignUp,
   finishPasswordReset,
   getAuthConfigurationIssues,
   getCurrentProfile,
-  resendEmailSignUpCode,
   setAuthSessionPersistence,
   signInWithEmail as apiSignIn,
   signInWithGoogle as apiGoogleSignIn,
@@ -147,25 +145,17 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
   const signUpWithEmail = useCallback(async (name: string, email: string, password: string) => {
     setAuthSessionPersistence(true)
-    return apiSignUp(name, email, password)
-  }, [])
-
-  const confirmSignUp = useCallback(async (email: string, code: string, password: string) => {
-    await confirmEmailSignUp(email, code)
-    await apiSignIn(email, password)
+    await apiSignUp(name, email, password)
+    setAuthNotice(null)
     await refreshSignedInState()
   }, [refreshSignedInState])
-
-  const resendSignUpCode = useCallback(async (email: string) => {
-    await resendEmailSignUpCode(email)
-  }, [])
 
   const sendPasswordReset = useCallback(async (email: string) => {
     await startPasswordReset(email)
   }, [])
 
-  const updatePassword = useCallback(async (email: string, code: string, password: string) => {
-    await finishPasswordReset(email, code, password)
+  const updatePassword = useCallback(async (email: string, resetToken: string, password: string) => {
+    await finishPasswordReset(email, resetToken, password)
     try { await signOutOfApi() } catch { /* The password change has already succeeded. */ }
     commit(emptyData)
   }, [commit])
@@ -319,8 +309,6 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       signInWithGoogle,
       signInWithEmail,
       signUpWithEmail,
-      confirmSignUp,
-      resendSignUpCode,
       sendPasswordReset,
       updatePassword,
       updateDisplayName,

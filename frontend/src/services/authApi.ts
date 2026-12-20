@@ -82,11 +82,11 @@ export async function signInWithEmail(email: string, password: string) {
 }
 
 export async function signUpWithEmail(name: string, email: string, password: string) {
-  const result = await apiRequest<{ needsConfirmation: boolean }>('/auth/signup', {
+  const result = await apiRequest<AuthResponse>('/auth/signup', {
     method: 'POST',
     body: JSON.stringify({ name: name.trim(), email: email.trim().toLowerCase(), password }),
   })
-  return result.needsConfirmation
+  storeToken(result.accessToken)
 }
 
 export async function confirmEmailSignUp(email: string, confirmationCode: string) {
@@ -101,10 +101,10 @@ export async function startPasswordReset(email: string) {
   await apiRequest('/auth/forgot', { method: 'POST', body: JSON.stringify({ email: email.trim().toLowerCase() }) })
 }
 
-export async function finishPasswordReset(email: string, confirmationCode: string, newPassword: string) {
+export async function finishPasswordReset(email: string, resetToken: string, newPassword: string) {
   await apiRequest('/auth/reset', {
     method: 'POST',
-    body: JSON.stringify({ email: email.trim().toLowerCase(), code: confirmationCode.trim(), password: newPassword }),
+    body: JSON.stringify({ email: email.trim().toLowerCase(), token: resetToken, password: newPassword }),
   })
 }
 
