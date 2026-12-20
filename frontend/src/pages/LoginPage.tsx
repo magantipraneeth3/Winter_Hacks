@@ -14,6 +14,22 @@ import { useAppData } from '../services/appData'
 import type { AuthIntent } from '../services/exchangeStore'
 
 type AuthPageMode = AuthIntent | 'forgot' | 'reset'
+type GoogleCredentialResponse = { credential?: string }
+
+declare global {
+  interface Window {
+    google?: {
+      accounts: {
+        id: {
+          initialize: (options: { client_id: string; callback: (response: GoogleCredentialResponse) => void }) => void
+          renderButton: (parent: HTMLElement, options: Record<string, string | number>) => void
+        }
+      }
+    }
+  }
+}
+
+const googleClientId = import.meta.env.VITE_GOOGLE_CLIENT_ID?.trim() ?? ''
 
 type LocationState = {
   from?: { pathname?: string; search?: string }
@@ -32,7 +48,7 @@ function describeAuthError(error: unknown) {
   const code = getErrorCode(error)
   const message = error instanceof Error ? error.message.toLowerCase() : ''
   if (code === 'auth_not_configured' || code === 'api_not_configured') {
-    return 'Cognito or the backend API is not configured yet. Add the AWS settings to frontend/.env.'
+    return 'The API is not configured yet. Add VITE_API_BASE_URL to frontend/.env.'
   }
   if (code === 'email_exists' || code === 'user_already_exists' || code === 'UsernameExistsException' || message.includes('already registered')) {
     return 'An account with this email already exists. Sign in instead.'
@@ -50,7 +66,7 @@ function describeAuthError(error: unknown) {
     return 'Choose at least 12 characters with uppercase and lowercase letters, a number, and a symbol.'
   }
   if (message.includes('failed to fetch')) {
-    return 'Could not reach AWS Cognito. Check your connection and Cognito configuration.'
+    return 'Could not reach the Secret Santa API. Check your connection and API URL.'
   }
   return error instanceof Error && error.message
     ? error.message
@@ -60,31 +76,55 @@ function describeAuthError(error: unknown) {
 function describeGoogleError(error: unknown) {
   const code = getErrorCode(error)
   const message = error instanceof Error ? error.message.toLowerCase() : ''
-  if (code === 'auth_not_configured') {
-    return 'Google sign-in needs a Cognito hosted UI domain and Google identity provider configuration.'
-  }
-  if (code === 'provider_disabled' || code === 'unsupported_provider') {
-    return 'Google sign-in is not enabled in the Cognito identity providers configuration.'
-  }
+  if (code === 'provider_disabled') return 'Google sign-in is not configured on the backend.'
   if (message.includes('failed to fetch')) {
-    return 'Could not reach Google authentication. Check your connection and Cognito configuration.'
+    return 'Could not reach Google authentication. Check your connection and Google OAuth settings.'
   }
   return error instanceof Error && error.message
     ? error.message
     : 'Google sign-in could not be completed. Please try again.'
 }
 
-function GoogleMark() {
-  return (
-    <span className="login-google-badge" aria-hidden="true">
-      <svg width="16" height="16" viewBox="0 0 24 24">
-        <path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.51h6.47a5.54 5.54 0 0 1-2.4 3.64v3.02h3.88c2.27-2.09 3.54-5.17 3.54-8.9Z" />
-        <path fill="#34A853" d="M12 24c3.24 0 5.95-1.07 7.94-2.9l-3.88-3.02c-1.08.72-2.45 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.27v3.11A12 12 0 0 0 12 24Z" />
-        <path fill="#FBBC05" d="M5.28 14.28A7.2 7.2 0 0 1 4.9 12c0-.79.14-1.56.38-2.28V6.61H1.27A12 12 0 0 0 0 12c0 1.94.46 3.77 1.27 5.39l4.01-3.11Z" />
-        <path fill="#EA4335" d="M12 4.77c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.27 6.61l4.01 3.11C6.23 6.88 8.88 4.77 12 4.77Z" />
-      </svg>
-    </span>
-  )
+function GoogleSignInButton({ text, onCredential }: { text: string; onCredential: (credential: string) => void }) {
+  const containerRef = useRef<HTMLDivElement>(null)
+  const callbackRef = useRef(onCredential)
+  useEffect(() => { callbackRef.current = onCredential }, [onCredential])
+
+  useEffect(() => {
+    if (!googleClientId || !containerRef.current) return
+    const render = () => {
+      if (!window.google || !containerRef.current) return
+      window.google.accounts.id.initialize({
+        client_id: googleClientId,
+        callback: (response) => {
+          if (response.credential) callbackRef.current(response.credential)
+        },
+      })
+      window.google.accounts.id.renderButton(containerRef.current, {
+        theme: 'outline',
+        size: 'large',
+        text,
+        shape: 'rectangular',
+        width: 360,
+      })
+    }
+    const existing = document.getElementById('google-identity-services')
+    if (window.google) {
+      render()
+      return
+    }
+    const script = (existing as HTMLScriptElement | null) ?? document.createElement('script')
+    script.addEventListener('load', render, { once: true })
+    if (!existing) {
+      script.id = 'google-identity-services'
+      script.src = 'https://accounts.google.com/gsi/client'
+      script.async = true
+      script.defer = true
+      document.head.appendChild(script)
+    }
+  }, [text])
+
+  return <div className="login-google-button" ref={containerRef} />
 }
 
 function validEmail(value: string) {
@@ -245,13 +285,14 @@ export default function LoginPage({ mode }: { mode: AuthPageMode }) {
     }
   }
 
-  const handleGoogleSignIn = async () => {
+  const handleGoogleSignIn = async (credential: string) => {
     clearFeedback()
     setIsGoogleSubmitting(true)
     try {
-      await signInWithGoogle(redirectTarget)
+      await signInWithGoogle(credential, redirectTarget)
     } catch (error: unknown) {
       setRequestError(describeGoogleError(error))
+    } finally {
       setIsGoogleSubmitting(false)
     }
   }
@@ -271,7 +312,7 @@ export default function LoginPage({ mode }: { mode: AuthPageMode }) {
         ? 'Enter the code sent to your email and choose a strong new password.'
         : 'Sign in to open your exchanges and wishlists.'
   const busy = isSubmitting || isGoogleSubmitting || !authReady
-  const showGoogle = (mode === 'signin' || mode === 'signup') && !awaitingEmailConfirmation
+  const showGoogle = Boolean(googleClientId) && (mode === 'signin' || mode === 'signup') && !awaitingEmailConfirmation
 
   return (
     <PageMotion>
@@ -416,10 +457,12 @@ export default function LoginPage({ mode }: { mode: AuthPageMode }) {
               {showGoogle && (
                 <>
                   <div className="login-divider"><span>OR</span></div>
-                  <button type="button" className="button button-outline login-google-button" onClick={handleGoogleSignIn} disabled={busy}>
-                    {isGoogleSubmitting ? <LoaderCircle size={17} className="auth-spinner" /> : <GoogleMark />}
-                    <span>{mode === 'signup' ? 'Sign up with Google' : 'Continue with Google'}</span>
-                  </button>
+                  {isGoogleSubmitting
+                    ? <p className="login-inline-hint" role="status"><LoaderCircle size={16} className="auth-spinner" /> Connecting to Google…</p>
+                    : <GoogleSignInButton
+                      text={mode === 'signup' ? 'signup_with' : 'continue_with'}
+                      onCredential={(credential) => { void handleGoogleSignIn(credential) }}
+                    />}
                 </>
               )}
 

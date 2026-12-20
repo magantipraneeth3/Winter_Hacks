@@ -1,37 +1,25 @@
-# Secret Santa
+# Secret Santa frontend
 
-A React, TypeScript, and Vite app for organizing private Secret Santa exchanges. Authentication uses Amazon Cognito through AWS Amplify Auth. Exchange data and draw assignments are stored by the AWS backend.
+React, TypeScript, and Vite frontend for the Secret Santa exchange app. It is hosted on Vercel and calls the Express API hosted on Render.
 
-## Frontend development
+## Local development
 
-```sh
-npm install
-cp .env.example .env
-npm run dev
-```
+Copy .env.example to .env, set VITE_API_BASE_URL to your running backend, then run:
 
-Deploy the AWS backend in the separate `Santa backend` project first. Copy its `ApiUrl`, `UserPoolId`, `UserPoolClientId`, and `HostedUiDomain` stack outputs into `frontend/.env` using the variable names shown in `.env.example`.
+    npm ci
+    npm run dev
 
-The user pool verifies email with a code. The signup and password reset pages collect and submit those codes. Google sign-in needs a Google identity provider configured in the Cognito user pool and app client; email and password sign-in work without that provider.
+VITE_API_BASE_URL is public configuration and is included in the built frontend. Do not put database URLs, SMTP credentials, JWT secrets, or other private values in Vercel frontend variables.
+
+## Deploy on Vercel
+
+1. Import the repository in Vercel and set the project root to the frontend folder.
+2. Use the Vite preset, build command npm run build, and output directory dist.
+3. Add VITE_API_BASE_URL using the deployed Render API origin, without a trailing slash.
+4. Optionally add VITE_GOOGLE_CLIENT_ID if Google sign-in is enabled. Set the same Google OAuth web client ID as GOOGLE_CLIENT_ID on Render.
+5. Deploy. vercel.json rewrites direct route visits to index.html for React Router.
+6. Add the resulting Vercel origin to CORS_ORIGINS on Render and redeploy the backend if it was not included earlier.
 
 ## Backend
 
-The backend project provisions Cognito, an API Gateway HTTP API with a Cognito JWT authorizer, Lambda, and an encrypted DynamoDB table with point-in-time recovery. Run these commands in the backend folder:
-
-```sh
-npm install
-npm run build
-npx cdk synth
-npx cdk bootstrap
-npx cdk deploy
-```
-
-AWS credentials and a selected AWS region are required for bootstrap and deploy. Deploying creates cloud resources and may incur AWS charges.
-
-## Exchange privacy and draws
-
-The API returns only the current member’s private participant data. Other participants’ wishlists, notes, preferences, and exclusions are not included in the roster response. The complete assignment map is never returned. A participant can request only their own assignment, and the recipient’s wishlist appears after that participant reveals the match.
-
-Draws use randomized bipartite matching, so self-assignments and each participant’s exclusions are avoided when a complete matching exists. The organizer can remove a late dropout and request a rematch. Any participant who already revealed their match keeps it. The removal is rejected without changes when the revealed recipient is the person being removed or no valid rematch preserves those revealed assignments.
-
-The API caps exchanges at 30 people so event deletion and late-rematch updates fit within DynamoDB transaction limits.
+The backend folder is Santa backend. It contains a Render Blueprint that provisions the Express service and PostgreSQL database. Set SMTP_URL and MAIL_FROM on Render to enable email verification and password reset. The exchange data, constrained draws, assignment privacy, and late-dropout rematching are handled by the API.

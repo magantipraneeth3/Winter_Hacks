@@ -13,7 +13,7 @@ export type AppDataContextValue = AppData & {
   authError: string
   authNotice: AuthNoticeState | null
   clearAuthError: () => void
-  signInWithGoogle: (redirectPath?: string) => Promise<void>
+  signInWithGoogle: (credential: string, redirectPath?: string) => Promise<void>
   signInWithEmail: (email: string, password: string) => Promise<void>
   signUpWithEmail: (name: string, email: string, password: string) => Promise<boolean>
   confirmSignUp: (email: string, code: string, password: string) => Promise<void>

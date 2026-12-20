@@ -5,16 +5,15 @@ import {
   confirmEmailSignUp,
   finishPasswordReset,
   getAuthConfigurationIssues,
-  getCognitoProfile,
+  getCurrentProfile,
   resendEmailSignUpCode,
   setAuthSessionPersistence,
-  signInWithEmail as cognitoSignIn,
-  signInWithGoogle as cognitoGoogleSignIn,
-  signOutOfCognito,
-  signUpWithEmail as cognitoSignUp,
+  signInWithEmail as apiSignIn,
+  signInWithGoogle as apiGoogleSignIn,
+  signOut as signOutOfApi,
+  signUpWithEmail as apiSignUp,
   startPasswordReset,
-  updateCognitoDisplayName,
-} from './cognito'
+} from './authApi'
 import {
   createExchange as createRemoteExchange,
   getAssignment as getRemoteAssignment,
@@ -79,7 +78,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
   }, [commit])
 
   const refreshSignedInState = useCallback(async () => {
-    const profile = await getCognitoProfile()
+    const profile = await getCurrentProfile()
     if (!profile) {
       commit(emptyData)
       return
@@ -97,7 +96,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     let active = true
     const restore = async () => {
       try {
-        const profile = await getCognitoProfile()
+        const profile = await getCurrentProfile()
         if (!active) return
         if (!profile) {
           commit(emptyData)
@@ -112,7 +111,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         }
       } catch {
         if (active && getAuthConfigurationIssues().length) {
-          setAuthError('Add the Cognito user pool settings and backend API URL to frontend/.env.')
+          setAuthError('Add VITE_API_BASE_URL to frontend/.env.')
         }
       } finally {
         if (active) setAuthReady(true)
@@ -127,32 +126,33 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     setAuthNotice(null)
   }, [])
 
-  const signInWithGoogle = useCallback(async (redirectPath?: string) => {
+  const signInWithGoogle = useCallback(async (credential: string, redirectPath?: string) => {
     setAuthSessionPersistence(true)
     setPostLoginRedirect(redirectPath ?? null)
     try {
-      await cognitoGoogleSignIn()
+      await apiGoogleSignIn(credential)
+      await refreshSignedInState()
     } catch (error) {
       setPostLoginRedirect(null)
       throw error
     }
-  }, [])
+  }, [refreshSignedInState])
 
   const signInWithEmail = useCallback(async (email: string, password: string) => {
     setAuthSessionPersistence(true)
-    await cognitoSignIn(email, password)
+    await apiSignIn(email, password)
     setAuthNotice(null)
     await refreshSignedInState()
   }, [refreshSignedInState])
 
   const signUpWithEmail = useCallback(async (name: string, email: string, password: string) => {
     setAuthSessionPersistence(true)
-    return cognitoSignUp(name, email, password)
+    return apiSignUp(name, email, password)
   }, [])
 
   const confirmSignUp = useCallback(async (email: string, code: string, password: string) => {
     await confirmEmailSignUp(email, code)
-    await cognitoSignIn(email, password)
+    await apiSignIn(email, password)
     await refreshSignedInState()
   }, [refreshSignedInState])
 
@@ -166,7 +166,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
   const updatePassword = useCallback(async (email: string, code: string, password: string) => {
     await finishPasswordReset(email, code, password)
-    try { await signOutOfCognito() } catch { /* The password change has already succeeded. */ }
+    try { await signOutOfApi() } catch { /* The password change has already succeeded. */ }
     commit(emptyData)
   }, [commit])
 
@@ -177,7 +177,6 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     }
     const profile = dataRef.current.profile
     if (!profile) throw new Error('Sign in to update your profile.')
-    await updateCognitoDisplayName(trimmed)
     await updateRemoteProfile(trimmed)
     const updatedProfile: Profile = { ...profile, name: trimmed }
     const exchanges = (await listExchanges()).map((exchange) => ({
@@ -190,7 +189,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(async () => {
     setPostLoginRedirect(null)
-    await signOutOfCognito()
+    await signOutOfApi()
     commit(emptyData)
     setAuthError('')
     setAuthNotice(null)

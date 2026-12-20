@@ -1,4 +1,4 @@
-import { apiRequest } from './cognito'
+import { apiRequest } from './authApi'
 import type { Exchange, Participant, WishlistItem } from './exchangeStore'
 
 type BackendExchange = Omit<Exchange, 'assignments'> & {
